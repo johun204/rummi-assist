@@ -88,7 +88,8 @@ class AssistService : AccessibilityService() {
     private fun secondsLeft(): Double {
         val now = System.currentTimeMillis()
         lastTimer?.let { t -> if (now - lastTimerAt < 2500) return t - (now - lastTimerAt) / 1000.0 }
-        return prefs.getInt(KEY_TURN_SECONDS, 15) - (now - turnStartAt) / 1000.0
+        // 숫자가 안 보이면 아직 16초 넘게 남은 것
+        return maxOf(16.0, prefs.getInt(KEY_TURN_SECONDS, 15) - (now - turnStartAt) / 1000.0)
     }
 
     private val prefs by lazy { getSharedPreferences("settings", Context.MODE_PRIVATE) }
@@ -437,14 +438,8 @@ class AssistService : AccessibilityService() {
             return schedule(1500)
         }
         emptyStreak = 0
-        // 타이머 숫자가 새로 나타나면(또는 크게 늘면) 내 턴 시작: 계획을 새로 세운다
-        if (f.timer != null) {
-            val prev = lastTimer
-            if (prev == null || System.currentTimeMillis() - lastTimerAt > 3000 || f.timer > prev + 3) {
-                plan = null; turnTotals = null; turnStartAt = System.currentTimeMillis()
-            }
-            lastTimer = f.timer; lastTimerAt = System.currentTimeMillis()
-        }
+        // 숫자는 턴 중간(약 16초)에야 나타난다. 새 턴 신호가 아니므로 계획은 건드리지 않는다.
+        if (f.timer != null) { lastTimer = f.timer; lastTimerAt = System.currentTimeMillis() }
         val sig = signature(f)
         if (sig == shownSig && shown != null) { shown = f; render() } // 화면은 그대로여도 남은 시간에 따라 표시 갱신
         if (sig != shownSig) {
