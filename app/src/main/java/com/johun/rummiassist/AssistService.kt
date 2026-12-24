@@ -1,145 +1,111 @@
 package com.johun.rummiassist
 
 import android.accessibilityservice.AccessibilityService
-import android.annotation.SuppressLint
+import android.accessibilityservice.GestureDescription
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.view.Display
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
-import android.widget.TextView
 import android.widget.Toast
-import com.johun.rummiassist.core.Advisor
+import androidx.core.content.ContextCompat
+import com.johun.rummiassist.core.Guide
 import com.johun.rummiassist.core.Recognizer
-import com.johun.rummiassist.core.Tracker
+import com.johun.rummiassist.core.TimerReader
 import java.util.concurrent.Executors
-import kotlin.math.abs
 
 /**
- * 접근성 서비스 하나로 캡처와 화면 위 표시를 모두 한다.
+ * 접근성 서비스 하나로 게임 감지, 화면 캡처, 화면 위 안내, 자동으로 내기를 모두 한다.
+ * 무엇을 할지는 전부 [Guide] 가 정하고, 여기서는 캡처를 넘겨주고 결과를 그리거나 손가락 대신 끈다.
  *
- * 떠 있는 버튼을 누르면 실시간 분석이 켜진다(다시 누르면 끔). 약 0.4초마다 게임 창을 캡처해 인식하고,
- * 화면 내용이 바뀌면 이전 제안은 바로 지운 뒤, 같은 화면이 2번 연속 확인되면 새 제안을 그린다
- * → 지금 판과 손패로 만들 수 없는 옛 제안은 남지 않는다.
- *
- * Android 14+ 는 게임 창만 캡처(takeScreenshotOfWindow)하므로 우리 표시가 캡처에 섞이지 않아 깜빡임이 없다.
- * 그보다 낮거나 창 캡처가 실패하면 전체 화면 캡처 순간에만 표시를 숨긴다.
+ * Android 14+ 는 게임 창만 캡처하므로 우리 표시가 섞이지 않는다. 그보다 낮거나 창 캡처가 안 되면
+ * 전체 화면을 캡처하는 순간에만 표시를 숨긴다.
  */
 class AssistService : AccessibilityService() {
-
     private lateinit var wm: WindowManager
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
+    private val prefs by lazy { prefs(this) }
+
+    // worker 스레드 전용
     private val recognizer = Recognizer()
+    private val guide = Guide().apply { onMeldDone = { main.post { prefs.edit().putBoolean(KEY_MELD, true).apply() } } }
+    private var lastHash = 0L
+    private var lastRead: Read? = null
+    private class Read(val rec: Recognizer.Result, val ring: Boolean, val digits: Int?)
 
-    private var bubble: TextView? = null
-    private var bubbleLp: WindowManager.LayoutParams? = null
-    private var highlight: HighlightView? = null
-    private var panel: ResultPanel? = null
-
+    // 메인 스레드 전용
+    private var arrows: ArrowView? = null
+    private var bar: Bar? = null
     private var live = false
-    private var windowCapture = Build.VERSION.SDK_INT >= 34
-    private var lastHash = 0L                 // 같은 화면이면 인식 생략 (worker 전용)
-    private var lastHashRec: Frame? = null    // (worker 전용)
-    private var shownSig: String? = null
-    private var pendingSig: String? = null
-    private var pendingCount = 0
+    private var gesturing = false
+    private var touchedAt = 0L
+    private var downs = 0 // 자동으로 끄는 동안 화면에 닿은 횟수(우리 것 포함)
+    private var message = ""
+    private var paused = false
     private var emptyStreak = 0
-    private var shown: Frame? = null
-    /** 첫 등록 전으로 바뀐 시점의 손패/판 장수: 여기서 손패가 3장 이상 판으로 나가면 등록한 것으로 본다. */
-    private var meldBase: Pair<Int, Int>? = null
-    /** 화살표를 그릴 단계(null = 전부) */
-    private var focus: Int? = 1
-    /** 사용자가 ◀▶ 로 고른 단계면 true (진행이 생기면 다시 자동) */
-    private var manualFocus = false
+    private var windowCapture = Build.VERSION.SDK_INT >= 34
 
-    /**
-     * 이번 턴의 고정 계획. 판+손패 구성이 같은 동안(타일을 옮기는 중)은 다시 계산하지 않고 진행만 따라간다
-     * → 옮기는 도중의 어중간한 판으로 새 계획을 세워 계획이 계속 바뀌는 일이 없다.
-     */
-    private var plan: Advisor.Advice? = null
-    /** 이번 턴 시작(판+손패 구성이 바뀐 직후) 때의 판 — 턴 도중 다시 계산할 때 이번 턴에 낸 타일을 알려고 */
-    private var turnStartBoard: List<com.johun.rummiassist.core.DetectedTile>? = null
-    private var turnTotals: Map<com.johun.rummiassist.core.TileKind, Int>? = null
-    private var lastDone = -1
-    /** 뽑기를 권하는 계획이라도 사용자가 「그래도 보기」를 눌렀으면 화살표 표시 */
-    private var showAnyway = false
-
-    /** 인식 결과 + 게임 창의 화면상 위치 + 아바타 위 남은 시간(내 차례일 때만) */
-    private class Frame(val rec: Recognizer.Result, val x: Int, val y: Int, val timer: Int? = null)
-
-    // ---- 남은 시간: 화면의 타이머 숫자를 읽고, 안 보이면 (설정 시간 - 턴 시작 후 지난 시간)
-    private var lastTimer: Int? = null
-    private var lastTimerAt = 0L
-    private var turnStartAt = System.currentTimeMillis()
-
-    private fun secondsLeft(): Double {
-        val now = System.currentTimeMillis()
-        lastTimer?.let { t -> if (now - lastTimerAt < 2500) return t - (now - lastTimerAt) / 1000.0 }
-        // 숫자가 안 보이면 아직 16초 넘게 남은 것
-        return maxOf(16.0, prefs.getInt(KEY_TURN_SECONDS, 15) - (now - turnStartAt) / 1000.0)
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        when (key) {
+            KEY_ENABLED -> applyEnabled()
+            KEY_AUTO, KEY_MELD, KEY_TURN_SECONDS -> { if (key == KEY_AUTO) paused = false; syncGuide(); showBar() }
+        }
     }
 
-    private val prefs by lazy { getSharedPreferences("settings", Context.MODE_PRIVATE) }
-    /** 첫 등록(30점) 완료 여부. 기본은 완료. 직접 끄면, 손패가 3장 이상 판으로 나간 뒤 다시 완료로. */
-    private var meldDone: Boolean
-        get() = prefs.getBoolean("meldDone", true)
-        set(v) = prefs.edit().putBoolean("meldDone", v).apply()
-    private var showLabels: Boolean
-        get() = prefs.getBoolean("showLabels", false)
-        set(v) = prefs.edit().putBoolean("showLabels", v).apply()
-    /** 손패 조커 사용 여부. 기본은 아껴 둠. */
-    private var useJoker: Boolean
-        get() = prefs.getBoolean("useJoker", false)
-        set(v) = prefs.edit().putBoolean("useJoker", v).apply()
-
-    /** 앱 화면의 「루미큐브 분석」 스위치. 꺼지면 버튼과 캡처 루프를 모두 없애 아무 일도 하지 않는다. */
-    private val prefListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == KEY_ENABLED) applyEnabled()
+    private fun syncGuide() {
+        val auto = prefs.getBoolean(KEY_AUTO, false); val meld = prefs.getBoolean(KEY_MELD, true); val sec = prefs.getInt(KEY_TURN_SECONDS, TURN_SECONDS)
+        worker.execute {
+            if (guide.auto != auto) guide.auto = auto
+            if (guide.meldDone != meld) guide.meldDone = meld
+            guide.clock.turnSeconds = sec
+        }
     }
 
-    // ------------------------------------------------------------ 루미큐브 앱 감지
+    // ------------------------------------------------------------ 켜고 끄기, 게임 감지
 
-    /** 루미큐브 앱이 지금 앞에 떠 있는가 */
     private var gameFg = false
-    /** 이번 게임에서 사용자가 「켜기」를 눌렀는가(게임을 잠깐 나갔다 10분 안에 오면 다시 묻지 않음) */
+    /** 「켜기」를 눌렀는지. 게임을 나갔다 10분 안에 돌아오면 다시 묻지 않는다. */
     private var activated = false
     private var leftAt = 0L
     private val gamePkg get() = prefs.getString(KEY_GAME_PKG, GAME_PKG) ?: GAME_PKG
 
-    private val actionReceiver = object : android.content.BroadcastReceiver() {
-        override fun onReceive(c: Context, i: android.content.Intent) {
-            when (i.action) {
-                ACTION_ACTIVATE -> showAssistant()
-                ACTION_DISMISS -> { activated = false; cancelAsk() }
-            }
+    private val actionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) = when (i.action) {
+            ACTION_ACTIVATE -> showAssistant()
+            else -> { activated = false; cancelAsk() }
         }
     }
 
     override fun onServiceConnected() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        // 기본값: 첫 등록 완료 + 패널 최소화 (업데이트한 기기도 한 번 맞춤)
-        if (!prefs.contains("defaults_v8")) prefs.edit().putBoolean("meldDone", true).putBoolean("panelMin", true).putBoolean("defaults_v8", true).apply()
-        val nm = getSystemService(android.app.NotificationManager::class.java)
-        nm.createNotificationChannel(android.app.NotificationChannel(CHANNEL, "루미큐브 실행 알림", android.app.NotificationManager.IMPORTANCE_HIGH))
-        androidx.core.content.ContextCompat.registerReceiver(
-            this, actionReceiver,
-            android.content.IntentFilter().apply { addAction(ACTION_ACTIVATE); addAction(ACTION_DISMISS) },
-            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel(CHANNEL, "루미큐브 실행 알림", NotificationManager.IMPORTANCE_HIGH))
+        ContextCompat.registerReceiver(
+            this, actionReceiver, IntentFilter().apply { addAction(ACTION_ACTIVATE); addAction(ACTION_DISMISS) }, ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
+        syncGuide()
         applyEnabled()
     }
 
@@ -152,17 +118,12 @@ class AssistService : AccessibilityService() {
     }
 
     /**
-     * 앞 화면 앱 판단: 창 전환 이벤트 직후 두 번(0.3초, 0.8초) + 스위치가 켜져 있는 동안 1.5초마다 가볍게 확인
-     * (이미 열려 있던 앱으로 돌아갈 땐 전환 이벤트가 오지 않기도 한다). 같은 앱이 두 번 연속 보일 때만 반영
-     * → 전환 애니메이션 중 잠깐 보이는 이전 앱 때문에 켜졌다 꺼졌다 하지 않는다. 창 목록만 보며 화면 캡처는 하지 않는다.
+     * 앞 화면 앱 판단: 창 전환 직후 두 번 + 1.5초마다(이미 열려 있던 앱으로 돌아갈 땐 이벤트가 오지 않기도 한다).
+     * 같은 앱이 두 번 연속 보일 때만 반영해, 전환 애니메이션 중에 켜졌다 꺼졌다 하지 않는다. 화면 캡처는 하지 않는다.
      */
     private val fgCheck = Runnable { checkForeground() }
     private val fgPoll = object : Runnable {
-        override fun run() {
-            if (!prefs.getBoolean(KEY_ENABLED, true)) return
-            checkForeground()
-            main.postDelayed(this, 1500)
-        }
+        override fun run() { checkForeground(); main.postDelayed(this, 1500) }
     }
     private var candidate: String? = null
     private var candidateCount = 0
@@ -179,10 +140,12 @@ class AssistService : AccessibilityService() {
         main.postDelayed(fgCheck, 800)
     }
 
-    /** 포커스된 일반 앱 창의 패키지. 알림창·키보드·우리 표시는 앱 창이 아니라서 바뀌지 않는다. */
+    /** 포커스된 일반 앱 창. 알림창·키보드·우리 표시는 앱 창이 아니라서 제외된다. */
+    private fun appWindow(): AccessibilityWindowInfo? = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+        .let { l -> l.firstOrNull { it.isFocused } ?: l.firstOrNull { it.isActive } }
+
     private fun foregroundPackage(): String? {
-        val w = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-            .let { l -> l.firstOrNull { it.isFocused } ?: l.firstOrNull { it.isActive } } ?: return null
+        val w = appWindow() ?: return null
         val pkg = w.root?.packageName?.toString()?.also { windowPkg[w.id] = it } ?: windowPkg[w.id]
         val title = w.title?.toString()
         // 게임 창 제목을 기억해 두면, 서비스가 게임보다 늦게 켜져 창을 못 알아볼 때도 제목으로 찾는다
@@ -200,7 +163,7 @@ class AssistService : AccessibilityService() {
             if (gameFg) return
             gameFg = true
             if (activated && System.currentTimeMillis() - leftAt < 10 * 60_000) showAssistant() else askToActivate()
-        } else if (pkg != packageName && gameFg) {
+        } else if (gameFg) {
             gameFg = false
             leftAt = System.currentTimeMillis()
             hideAssistant()
@@ -210,395 +173,251 @@ class AssistService : AccessibilityService() {
 
     /** 「루미큐브가 실행됐어요 — 어시스턴트를 켤까요?」 알림. 알림이 꺼져 있으면 버튼만 띄운다. */
     private fun askToActivate() {
-        val nm = getSystemService(android.app.NotificationManager::class.java)
-        if (!nm.areNotificationsEnabled()) { if (bubble == null) addBubble(); return }
-        fun pi(action: String, code: Int) = android.app.PendingIntent.getBroadcast(
-            this, code, android.content.Intent(action).setPackage(packageName),
-            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+        val nm = getSystemService(NotificationManager::class.java)
+        if (!nm.areNotificationsEnabled()) return showBar()
+        fun pi(action: String, code: Int) = PendingIntent.getBroadcast(
+            this, code, Intent(action).setPackage(packageName), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val n = android.app.Notification.Builder(this, CHANNEL)
+        nm.notify(NOTIF_ID, Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("루미큐브가 실행됐어요")
             .setContentText("어시스턴트를 켤까요? 누르면 바로 실시간 분석을 시작합니다.")
             .setContentIntent(pi(ACTION_ACTIVATE, 1))
-            .addAction(android.app.Notification.Action.Builder(null, "켜기", pi(ACTION_ACTIVATE, 1)).build())
-            .addAction(android.app.Notification.Action.Builder(null, "이번엔 안 함", pi(ACTION_DISMISS, 2)).build())
+            .addAction(Notification.Action.Builder(null, "켜기", pi(ACTION_ACTIVATE, 1)).build())
+            .addAction(Notification.Action.Builder(null, "이번엔 안 함", pi(ACTION_DISMISS, 2)).build())
             .setAutoCancel(true)
-            .setCategory(android.app.Notification.CATEGORY_RECOMMENDATION)
-            .build()
-        nm.notify(NOTIF_ID, n)
+            .setCategory(Notification.CATEGORY_RECOMMENDATION)
+            .build())
     }
 
-    private fun cancelAsk() = getSystemService(android.app.NotificationManager::class.java).cancel(NOTIF_ID)
+    private fun cancelAsk() = getSystemService(NotificationManager::class.java).cancel(NOTIF_ID)
 
-    /** 버튼을 띄우고 바로 실시간 분석 시작 */
-    private fun showAssistant() {
-        activated = true
-        cancelAsk()
-        if (bubble == null) addBubble()
-        if (!live) startLive()
-    }
+    private fun showAssistant() { activated = true; cancelAsk(); startLive() }
 
-    private fun hideAssistant() {
-        stopLive()
-        bubble?.let { wm.removeView(it) }
-        bubble = null
-    }
+    private fun hideAssistant() { stopLive(); bar?.remove(); bar = null }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
-        // 회전·펼침으로 화면 크기가 바뀌면 버튼과 패널을 화면 안으로
-        main.postDelayed({ clampBubble(); panel?.clamp() }, 300)
+        main.postDelayed({ bar?.clamp() }, 300) // 회전·펼침으로 화면 크기가 바뀌면 창을 화면 안으로
     }
 
     override fun onInterrupt() {}
 
     override fun onDestroy() {
         prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
-        main.removeCallbacks(fgPoll)
+        main.removeCallbacksAndMessages(null)
         runCatching { unregisterReceiver(actionReceiver) }
         cancelAsk()
-        stopLive()
-        bubble?.let { wm.removeView(it) }
-        bubble = null
+        hideAssistant()
         worker.shutdownNow()
         super.onDestroy()
     }
 
-    // ------------------------------------------------------------ 떠 있는 버튼
+    // ------------------------------------------------------------ 화면 표시
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun addBubble() {
-        val d = resources.displayMetrics.density
-        val size = (52 * d).toInt()
-        val v = TextView(this).apply {
-            textSize = 14f
-            setTextColor(0xFFFFFFFF.toInt())
-            gravity = Gravity.CENTER
-            elevation = 6 * d
-        }
-        val lp = overlayParams(size, size, touchable = true).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = prefs.getInt("bx", (8 * d).toInt())
-            y = prefs.getInt("by", (200 * d).toInt())
-        }
-        val slop = ViewConfiguration.get(this).scaledTouchSlop
-        var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var dragging = false
-        val longPress = Runnable { dragging = true; stopLive(); toast("실시간 분석을 껐어요") }
-        v.setOnTouchListener { _, e ->
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = e.rawX; downY = e.rawY; startX = lp.x; startY = lp.y; dragging = false
-                    main.postDelayed(longPress, 600)
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = e.rawX - downX; val dy = e.rawY - downY
-                    if (!dragging && (abs(dx) > slop || abs(dy) > slop)) { dragging = true; main.removeCallbacks(longPress) }
-                    if (dragging) { lp.x = startX + dx.toInt(); lp.y = startY + dy.toInt(); clampBubble() }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    main.removeCallbacks(longPress)
-                    if (dragging) prefs.edit().putInt("bx", lp.x).putInt("by", lp.y).apply()
-                    else if (e.actionMasked == MotionEvent.ACTION_UP) if (live) stopLive() else startLive()
-                }
-            }
-            true
-        }
-        wm.addView(v, lp)
-        bubble = v; bubbleLp = lp
-        updateBubble()
-        v.post { clampBubble() }
+    private fun showBar() {
+        if (bar == null && !gameFg) return
+        val b = bar ?: Bar(
+            this, wm, onTouchOutside = ::userTouched,
+            onLive = { if (live) stopLive() else startLive() },
+            onMeld = { prefs.edit().putBoolean(KEY_MELD, !prefs.getBoolean(KEY_MELD, true)).apply() },
+            onAuto = {
+                val on = !prefs.getBoolean(KEY_AUTO, false)
+                if (on) warnAuto(this)
+                prefs.edit().putBoolean(KEY_AUTO, on).apply()
+            },
+        ).also { bar = it }
+        b.show(live, message, prefs.getBoolean(KEY_MELD, true), prefs.getBoolean(KEY_AUTO, false), paused)
     }
 
-    /** 버튼이 화면 밖으로 나가지 않게 */
-    private fun clampBubble() {
-        val v = bubble ?: return
-        val lp = bubbleLp ?: return
-        val b = wm.currentWindowMetrics.bounds
-        val w = if (v.width > 0) v.width else lp.width
-        val h = if (v.height > 0) v.height else lp.height
-        lp.x = lp.x.coerceIn(0, maxOf(0, b.width() - w))
-        lp.y = lp.y.coerceIn(0, maxOf(0, b.height() - h))
-        wm.updateViewLayout(v, lp)
+    private fun showArrows(v: Guide.View?, x: Int, y: Int) {
+        val a = arrows ?: ArrowView(this).also {
+            wm.addView(it, overlayParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, touchable = false))
+            arrows = it
+        }
+        a.show(v, x, y)
     }
 
-    private fun updateBubble() {
-        val v = bubble ?: return
-        val d = resources.displayMetrics.density
-        v.text = if (live) "LIVE" else "루미"
-        v.background = roundRect(if (live) 0xE02E7D32.toInt() else 0xE01F4FA8.toInt(), 26 * d, 0xFFF2EFE6.toInt(), 2 * d)
+    private fun startLive() {
+        live = true; message = "분석 중…"; emptyStreak = 0
+        showBar(); schedule(0)
     }
 
-    // ------------------------------------------------------------ 실시간 루프
+    private fun stopLive() {
+        live = false
+        main.removeCallbacks(tick)
+        arrows?.let { wm.removeView(it) }; arrows = null
+        if (bar != null) showBar()
+    }
 
-    private val tick = Runnable { if (live) captureOnce() }
+    // ------------------------------------------------------------ 캡처 → 인식 → 안내
+
+    private val tick = Runnable { if (live && !gesturing) capture() }
 
     private fun schedule(ms: Long) {
         main.removeCallbacks(tick)
         if (live) main.postDelayed(tick, ms)
     }
 
-    private fun startLive() {
-        live = true
-        shownSig = null; pendingSig = null; pendingCount = 0; emptyStreak = 0
-        updateBubble()
-        showStatus("분석 중…")
-        schedule(0)
-    }
-
-    private fun stopLive() {
-        live = false
-        plan = null
-        main.removeCallbacks(tick)
-        updateBubble()
-        clearResults()
-    }
-
-    private fun captureOnce() {
+    private fun capture() {
         if (!(getSystemService(POWER_SERVICE) as PowerManager).isInteractive) return schedule(3000)
-        if (windowCapture && Build.VERSION.SDK_INT >= 34) {
-            val w = gameWindow()
-            if (w != null) {
-                val b = Rect().also { w.getBoundsInScreen(it) }
-                takeScreenshotOfWindow(w.id, worker, callback(b.left, b.top, fullScreen = false))
-                return
-            }
+        val w = if (windowCapture) appWindow() else null
+        if (w != null && Build.VERSION.SDK_INT >= 34) {
+            val b = Rect().also { w.getBoundsInScreen(it) }
+            return takeScreenshotOfWindow(w.id, worker, callback(b.left, b.top, fullScreen = false))
         }
-        // 전체 화면 캡처: 우리 표시가 섞이지 않게 잠깐 숨긴다.
-        setOverlaysVisible(false)
+        overlaysVisible(false) // 전체 화면 캡처: 우리 표시가 섞이지 않게 잠깐 숨긴다
         main.postDelayed({ takeScreenshot(Display.DEFAULT_DISPLAY, worker, callback(0, 0, fullScreen = true)) }, 120)
     }
 
-    /** 포커스된(없으면 활성, 그것도 없으면 가장 큰) 일반 앱 창. 우리 표시는 접근성 오버레이 창이라 제외된다. */
-    private fun gameWindow(): AccessibilityWindowInfo? {
-        val apps = windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-        return apps.firstOrNull { it.isFocused } ?: apps.firstOrNull { it.isActive }
-            ?: apps.maxByOrNull { w -> Rect().also { w.getBoundsInScreen(it) }.let { it.width() * it.height() } }
-    }
+    private fun overlaysVisible(v: Boolean) { arrows?.visibility = if (v) View.VISIBLE else View.INVISIBLE; bar?.visible(v) }
+
+    /** empty: 타일이 하나도 없는 화면(메뉴 등), move: 지금 자동으로 끌 것 */
+    private class Result(val empty: Boolean, val view: Guide.View, val move: Guide.Arrow?, val pause: String?)
 
     private fun callback(ox: Int, oy: Int, fullScreen: Boolean) = object : TakeScreenshotCallback {
         override fun onSuccess(result: ScreenshotResult) {
+            val now = SystemClock.elapsedRealtime()
             val hw = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
             val copy = hw?.copy(Bitmap.Config.ARGB_8888, false)
             hw?.recycle()
             result.hardwareBuffer.close()
-            if (fullScreen) main.post { setOverlaysVisible(true) }
-            if (copy == null) { main.post { schedule(LIVE_MS) }; return }
-            val bmp = if (fullScreen) uprightToScreen(copy) else copy
-            val frame = try { recognize(bmp, ox, oy) } catch (t: Throwable) { null }
-            main.post { if (frame != null) onFrame(frame) else schedule(LIVE_MS) }
+            if (fullScreen) main.post { overlaysVisible(true) }
+            val out = runCatching {
+                val r = read(if (fullScreen) upright(copy!!) else copy!!)
+                val v = guide.frame(r.rec, r.ring, r.digits, now)
+                Result(r.rec.tiles.isEmpty(), v, guide.takeAuto(), guide.pause)
+            }.getOrNull()
+            main.post {
+                if (!live) return@post
+                if (out == null) schedule(LIVE_MS) else onResult(out, ox, oy)
+            }
         }
 
         override fun onFailure(errorCode: Int) {
             main.post {
-                if (fullScreen) setOverlaysVisible(true)
+                if (fullScreen) overlaysVisible(true)
                 when (errorCode) {
-                    ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> schedule(400)
-                    ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> { showStatus("게임이 화면 캡처를 막고 있어요"); schedule(2000) }
-                    else -> {
-                        // 창 캡처가 안 되는 기기/게임이면 전체 화면 캡처로 바꾼다.
-                        if (!fullScreen) windowCapture = false
-                        schedule(LIVE_MS)
-                    }
+                    ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> schedule(LIVE_MS)
+                    ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> { message = "게임이 화면 캡처를 막고 있어요"; showBar(); schedule(2000) }
+                    else -> { if (!fullScreen) windowCapture = false; schedule(LIVE_MS) } // 창 캡처가 안 되는 기기면 전체 화면으로
                 }
             }
         }
     }
 
-    /** worker 스레드: 이전과 픽셀이 같으면 인식을 건너뛴다. */
-    private fun recognize(bmp: Bitmap, ox: Int, oy: Int): Frame {
+    /** 이전과 픽셀이 같으면 인식을 건너뛴다. */
+    private fun read(bmp: Bitmap): Read {
         val w = bmp.width; val h = bmp.height
         val px = IntArray(w * h)
         bmp.getPixels(px, 0, w, 0, 0, w, h)
-        var hash = (w.toLong() shl 32) xor h.toLong() xor (ox.toLong() shl 16) xor (oy.toLong() shl 48)
+        var hash = (w.toLong() shl 32) xor h.toLong()
         var i = 0
         while (i < px.size) { hash = hash * 31 + px[i]; i += 97 }
-        lastHashRec?.let { if (hash == lastHash) return it }
-        val f = Frame(recognizer.recognize(px, w, h), ox, oy, com.johun.rummiassist.core.TimerReader.read(px, w, h))
-        lastHash = hash; lastHashRec = f
-        return f
+        lastRead?.let { if (hash == lastHash) return it }
+        return Read(recognizer.recognize(px, w, h), TimerReader.myTurn(px, w, h), TimerReader.read(px, w, h)).also { lastHash = hash; lastRead = it }
     }
 
     /** 캡처가 현재 화면 방향과 가로/세로가 다르면 화면 방향으로 돌린다. */
-    private fun uprightToScreen(bmp: Bitmap): Bitmap {
+    private fun upright(bmp: Bitmap): Bitmap {
         val b = wm.currentWindowMetrics.bounds
-        val screenLandscape = b.width() > b.height()
-        if ((bmp.width > bmp.height) == screenLandscape) return bmp
+        if ((bmp.width > bmp.height) == (b.width() > b.height())) return bmp
         @Suppress("DEPRECATION")
-        val rot = wm.defaultDisplay.rotation
-        val m = Matrix().apply { postRotate(360f - rot * 90f) }
+        val m = Matrix().apply { postRotate(360f - wm.defaultDisplay.rotation * 90f) }
         return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, false)
     }
 
-    private fun onFrame(f: Frame) {
-        if (!live) return
-        if (f.rec.tiles.isEmpty()) {
-            // 게임 화면이 아님: 표시를 치우고 천천히 확인
-            if (++emptyStreak >= 2) { shownSig = null; pendingSig = null; clearResults() }
-            return schedule(1500)
-        }
+    private fun onResult(r: Result, ox: Int, oy: Int) {
+        // 게임판이 아닌 화면: 표시를 치우고 천천히 확인
+        if (r.empty) { if (++emptyStreak >= 2) { message = "게임판을 기다리는 중"; showBar(); showArrows(null, 0, 0) }; return schedule(1500) }
         emptyStreak = 0
-        // 숫자는 턴 중간(약 16초)에야 나타난다. 새 턴 신호가 아니므로 계획은 건드리지 않는다.
-        if (f.timer != null) { lastTimer = f.timer; lastTimerAt = System.currentTimeMillis() }
-        val sig = signature(f)
-        if (sig == shownSig && shown != null) { shown = f; render() } // 화면은 그대로여도 남은 시간에 따라 표시 갱신
-        if (sig != shownSig) {
-            if (sig == pendingSig) pendingCount++ else { pendingSig = sig; pendingCount = 1 }
-            if (pendingCount >= 2) {
-                shownSig = sig
-                updateMeld(f)
-                shown = f
-                render()
-            } else if (shownSig != null) {
-                // 화면이 바뀜: 옛 제안은 바로 지운다.
-                shownSig = null; shown = null
-                highlight?.setAdvice(null, false)
-                showStatus("화면 변화 감지 — 분석 중…")
-            }
+        val v = r.view
+        paused = r.pause != null
+        message = listOfNotNull(v.seconds?.let { "⏱$it" }, v.text, r.pause?.takeIf { v.seconds != null }).joinToString(" · ")
+        showBar(); showArrows(v, ox, oy)
+        // 이 화면을 계산하는 사이에 자동을 껐거나 화면을 만졌으면 끌지 않는다
+        val go = r.move != null && prefs.getBoolean(KEY_AUTO, false) && SystemClock.uptimeMillis() - touchedAt > 2000
+        if (go) drag(r.move!!, ox, oy) else schedule(if (windowCapture) LIVE_MS else 1000)
+    }
+
+    // ------------------------------------------------------------ 자동으로 내기
+
+    /** 손가락 대신 한 장을 끈다. 도중에 사용자가 만지면 시스템이 끌던 것을 취소한다. 턴 종료(✓)와 뽑기(+)는 누르지 않는다. */
+    private fun drag(a: Guide.Arrow, ox: Int, oy: Int) {
+        if (foregroundPackage() != gamePkg) return schedule(LIVE_MS)
+        val x0 = (a.from[0].cx + ox).toFloat(); val y0 = (a.from[0].cy + oy).toFloat()
+        val x1 = (a.to[0].cx + ox).toFloat(); val y1 = (a.to[0].cy + oy).toFloat()
+        fun path(x: Float, y: Float, tx: Float, ty: Float) = Path().apply { moveTo(x, y); lineTo(tx, ty) }
+        val press = GestureDescription.StrokeDescription(path(x0, y0, x0, y0 + 1), 0, PRESS_MS, true)
+        val move = press.continueStroke(path(x0, y0 + 1, x1, y1), 0, DRAG_MS, true)
+        val hold = move.continueStroke(path(x1, y1, x1, y1 + 1), 0, HOLD_MS, false)
+        gesturing = true; downs = 0
+        bar?.touchable(false)
+        fun end(cancelled: Boolean) {
+            gesturing = false
+            bar?.touchable(true)
+            if (cancelled) worker.execute { guide.pauseAuto("화면을 만짐") }
+            schedule(SETTLE_MS)
         }
-        // 전체 화면 캡처 방식은 캡처마다 표시를 숨기므로 덜 자주.
-        schedule(if (windowCapture) LIVE_MS else 1000)
-    }
-
-    private fun updateMeld(f: Frame) {
-        val hand = f.rec.hand.size; val board = f.rec.board.size
-        if (meldDone) return
-        val base = meldBase ?: (hand to board).also { meldBase = it }
-        val played = base.first - hand
-        if (played >= 3 && board - base.second >= played) { meldDone = true; meldBase = null }
-    }
-
-    /** 타일 종류·위치(8px 단위)·창 위치가 같으면 같은 화면 */
-    private fun signature(f: Frame) = buildString {
-        append(f.x).append(',').append(f.y).append('|')
-        for (t in f.rec.tiles.sortedWith(compareBy({ it.glyph.cy / 8 }, { it.glyph.cx / 8 })))
-            append(t.kind).append(if (t.inHand) 'h' else 'b').append(t.glyph.cx / 8).append(',').append(t.glyph.cy / 8).append(';')
-    }
-
-    // ------------------------------------------------------------ 결과 표시
-
-    private fun render() {
-        val f = shown ?: return
-        var advice = plan
-        var prog: Tracker.Progress? = null
-        if (advice != null && Tracker.sameTotals(advice.recognized, f.rec)) {
-            // 게임이 판을 줄이거나 옮겼으면(자동 축소) 같은 계획을 새 좌표로 옮겨 이어 간다
-            val followed = Tracker.follow(advice, f.rec)
-            if (followed == null) advice = null
-            else {
-                prog = Tracker.track(followed, f.rec)
-                if (prog.deviated) { advice = null; prog = null } // 계획과 다르게 옮김 → 지금 판에서 다시
-                else if (followed !== advice) { advice = followed; plan = followed }
-            }
-        } else advice = null
-        if (advice == null) {
-            // 판+손패 구성이 바뀌었으면 새 턴: 지금 판을 턴 시작 판으로 기억
-            val totals = f.rec.tiles.groupingBy { it.kind }.eachCount()
-            if (totals != turnTotals) { turnTotals = totals; turnStartBoard = f.rec.board }
-            val placed = turnStartBoard?.let { Advisor.placedSince(it, f.rec.board) } ?: emptyList()
-            if (totals != turnTotals) turnStartAt = System.currentTimeMillis()
-            advice = try {
-                Advisor.advise(f.rec, meldDone, useJoker, moveBudget = moveBudget(), placedThisTurn = placed)
-            } catch (t: Throwable) {
-                return showStatus("계산 오류: ${t.message}")
-            }
-            plan = advice
-            prog = Tracker.track(advice, f.rec)
-            focus = 1; manualFocus = false; lastDone = -1; showAnyway = false
+        fun send(strokes: List<GestureDescription.StrokeDescription>) {
+            if (strokes.isEmpty()) return end(false)
+            val ok = dispatchGesture(GestureDescription.Builder().addStroke(strokes[0]).build(), object : GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) = send(strokes.drop(1))
+                override fun onCancelled(g: GestureDescription?) = end(true)
+            }, main)
+            if (!ok) end(true)
         }
-        // 진행이 생기면 아직 안 끝난 첫 단계로 자동 이동
-        val doneNow = prog!!.done.size
-        if (doneNow != lastDone) { manualFocus = false; lastDone = doneNow }
-        if (!manualFocus) focus = advice.steps.firstOrNull { !it.blocked && !prog.stepDone(it) }?.number
-            ?: advice.steps.firstOrNull()?.number
-        val hv = highlight ?: HighlightView(this).also {
-            wm.addView(it, overlayParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, touchable = false))
-            highlight = it
-            panel?.bringToFront()
-        }
-        val fNow = focus?.takeIf { n -> advice.steps.any { it.number == n } }
-        val left = secondsLeft()
-        val visible = Advisor.stepsWithin(advice, prog.done, left)
-        hv.setAdvice(advice, showLabels, f.x, f.y, fNow, prog, f.rec, showAnyway, visible)
-        showPanel(advice, null, fNow, prog, left, visible)
+        main.postDelayed({ if (live) send(listOf(press, move, hold)) else end(false) }, 60) // 창이 터치를 통과시키도록 바뀔 시간
     }
 
-    /** 남은 시간 안에 할 수 있는 이동 수(이동 1번 ≈ 2.3초: 끌기 1.5초 + 화면 확인 0.8초) */
-    private fun moveBudget() = (secondsLeft() / 2.3).toInt().coerceAtLeast(1)
-
-    private fun showStatus(msg: String) {
-        if (!live) return toast(msg)
-        showPanel(null, msg)
+    /**
+     * 우리 창 밖에 손가락이 닿음. 우리가 끄는 것도 한 번 들어오므로, 끄는 중에는 두 번째부터가 사용자의 손이다
+     * (안드로이드 17 에서는 사용자가 만져도 끌기가 onCancelled 로 끝나지 않는다). 이번 턴에는 자동으로 움직이지 않는다.
+     */
+    private fun userTouched() {
+        if (gesturing && ++downs < 2) return
+        touchedAt = SystemClock.uptimeMillis()
+        worker.execute { guide.pauseAuto("화면을 만짐") }
     }
-
-    private fun showPanel(
-        advice: Advisor.Advice?, status: String?, shownFocus: Int? = null, prog: Tracker.Progress? = null,
-        seconds: Double? = null, visible: Set<Int>? = null,
-    ) {
-        val p = panel ?: ResultPanel(this, wm).also { panel = it }
-        p.show(
-            advice, status, meldDone, showLabels, useJoker,
-            onMeldToggle = { meldDone = it; meldBase = null; plan = null; render() },
-            onLabelsToggle = { showLabels = it; render() },
-            onJokerToggle = { useJoker = it; plan = null; render() },
-            onClose = { stopLive() },
-            focus = shownFocus,
-            // n = 단계 번호, 0 = 전체
-            onFocus = { n -> focus = if (n == 0) null else n; manualFocus = true; render() },
-            progress = prog,
-            overTimeVisible = showAnyway,
-            seconds = seconds, visibleSteps = visible,
-            onShowAnyway = { showAnyway = true; prefs.edit().putBoolean("panelMin", false).apply(); render() },
-        )
-        bringBubbleToFront()
-    }
-
-    private fun bringBubbleToFront() {
-        val v = bubble ?: return
-        val lp = bubbleLp ?: return
-        wm.removeView(v)
-        wm.addView(v, lp)
-    }
-
-    private fun setOverlaysVisible(visible: Boolean) {
-        val vis = if (visible) View.VISIBLE else View.INVISIBLE
-        highlight?.visibility = vis
-        panel?.setVisible(visible)
-        bubble?.visibility = vis
-    }
-
-    private fun clearResults() {
-        highlight?.let { wm.removeView(it) }
-        highlight = null
-        panel?.remove()
-        panel = null
-        shown = null
-    }
-
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
     companion object {
         const val KEY_ENABLED = "enabled"
-        /** 한 턴 제한 시간(초) */
+        const val KEY_AUTO = "auto"
+        const val KEY_MELD = "meldDone"
         const val KEY_TURN_SECONDS = "turnSeconds"
         /** 감지할 게임 패키지(디버그 빌드에서만 바꿀 수 있음) */
         const val KEY_GAME_PKG = "gamePackage"
         const val GAME_PKG = "com.rummikubfree"
-        const val CHANNEL = "game_detected"
-        const val NOTIF_ID = 1
-        const val ACTION_ACTIVATE = "com.johun.rummiassist.ACTIVATE"
-        const val ACTION_DISMISS = "com.johun.rummiassist.DISMISS"
+        const val TURN_SECONDS = 30
+        private const val CHANNEL = "game_detected"
+        private const val NOTIF_ID = 1
+        private const val ACTION_ACTIVATE = "com.johun.rummiassist.ACTIVATE"
+        private const val ACTION_DISMISS = "com.johun.rummiassist.DISMISS"
 
         /** 실시간 캡처 간격(시스템 제한 약 0.33초) */
-        const val LIVE_MS = 400L
+        private const val LIVE_MS = 400L
+
+        // 자동 끌기(ms): 누르기, 옮기기, 놓기 전 멈추기, 놓은 뒤 게임이 정리할 시간
+        private const val PRESS_MS = 80L
+        private const val DRAG_MS = 450L
+        private const val HOLD_MS = 120L
+        private const val SETTLE_MS = 300L
+
+        /** 설정. 처음 열 때 예전 버전의 값을 정리한다(잘못된 기본값이던 15초 → 30초). */
+        fun prefs(c: Context): SharedPreferences = c.getSharedPreferences("settings", Context.MODE_PRIVATE).also { p ->
+            if (!p.contains("v20")) p.edit().apply {
+                if (p.getInt(KEY_TURN_SECONDS, TURN_SECONDS) == 15) remove(KEY_TURN_SECONDS)
+                for (k in listOf("useJoker", "showLabels", "panelMin", "defaults_v8", "bx", "by")) remove(k)
+                putBoolean("v20", true)
+            }.commit()
+        }
+
+        fun warnAuto(c: Context) = Toast.makeText(c, "자동으로 내기: 온라인 대전에서는 계정 제재 위험이 있을 수 있어요", Toast.LENGTH_LONG).show()
 
         fun overlayParams(w: Int, h: Int, touchable: Boolean) = WindowManager.LayoutParams(
-            w, h,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                (if (touchable) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE),
+            w, h, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or (if (touchable) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE),
             PixelFormat.TRANSLUCENT,
         ).apply {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS

@@ -4,6 +4,9 @@ import com.johun.rummiassist.core.DetectedTile
 import com.johun.rummiassist.core.Recognizer
 import com.johun.rummiassist.core.TileColor
 import com.johun.rummiassist.core.TileKind
+import com.johun.rummiassist.core.Grid
+import com.johun.rummiassist.core.Guide
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.max
@@ -222,90 +225,52 @@ class SyntheticTest {
         assertTrue("$fails/$n synthetic scenes failed", fails == 0)
     }
 
-    /** 다양한 크기/배치의 화면에서 제안대로 옮긴 결과가 항상 유효한 판인지. */
+    /** 다양한 크기/배치의 화면에서 화살표대로 끝까지 옮겨 본다. 멈춰도 된다고 한 순간과 끝난 뒤의 판은 항상 유효해야 한다. */
     @Test fun movesProduceValidBoard() {
-        val rec = Recognizer()
-        var bad = 0; var checked = 0; var noRoom = 0; var total = 0; var stepsN = 0; var plans = 0
-        val roomLog = ArrayList<Int>()
-        val n = (System.getenv("SYN_N") ?: "120").toInt()
-        for (seed in 1..n) {
+        val rec = Recognizer(); var turns = 0; var moves = 0; val bad = ArrayList<String>()
+        for (seed in 1..(System.getenv("SYN_N") ?: "120").toInt()) {
             val sc = makeScene(seed)
             val r = rec.recognize(sc.img.px, sc.img.w, sc.img.h)
-            for (meld in listOf(true, false)) for (joker in listOf(true, false)) {
-                val a = com.johun.rummiassist.core.Advisor.advise(r, meld, joker)
-                if (a.sets.isEmpty()) continue
-                checked++
-                noRoom += a.sets.count { it.noRoom }; total += a.sets.size
-                stepsN += a.steps.count { !it.sets.any { s -> s.noRoom } }; plans++
-                if (a.sets.any { it.noRoom }) {
-                    // 판 칸 수 대비 완성 판 타일 수(세트 사이 한 칸 포함)
-                    val bw = (r.board.firstOrNull() ?: r.hand.first()).rect
-                    val cols = (r.width * 0.71 / (bw.width * 1.04)).toInt()
-                    val rowsN = ((r.rackTop - r.height * 0.1) / (bw.height * 1.04)).toInt()
-                    val need = a.sets.sumOf { it.tiles.size + 1 } + r.board.size + r.boardSets.size
-                    roomLog += (100 * need / maxOf(1, cols * rowsN))
-                    if (need < cols * rowsN * 0.6) println("ROOM? seed=$seed meld=$meld need=$need cells=${cols * rowsN} sets=${a.sets.size}")
-                }
-                layoutProblem(a)?.let { bad++; println("LAYOUT seed=$seed meld=$meld joker=$joker: $it") }
+            for (meld in listOf(true, false)) for (auto in listOf(false, true)) {
+                val desk = Desk(r, Grid(r).pitch); val guide = Guide(300).also { it.meldDone = meld; it.auto = auto }
+                runCatching { Turn(guide, desk, dragMs = if (auto) 2000 else 2800).play().also { moves += it.moves.size } }.onFailure { bad += "seed=$seed meld=$meld auto=$auto: ${it.message}" }
+                if (!desk.valid()) bad += "seed=$seed meld=$meld auto=$auto: 끝이 무효"
+                turns++
             }
         }
-        println("steps: 계획당 평균 ${"%.2f".format(stepsN.toDouble() / maxOf(1, plans))} 단계")
-        println("layout: ${checked - bad}/$checked ok, 자리 없음 세트 $noRoom/$total, 그때 필요칸/전체칸(%) ${roomLog.sorted()}")
-        assertTrue("$bad/$checked layouts invalid", bad == 0)
+        println("moves: ${turns - bad.size}/$turns ok, 이동 $moves"); bad.forEach { println("BAD $it") }
+        assertTrue("${bad.size}/$turns", bad.isEmpty())
     }
 
-    /**
-     * 끝에서 끝까지: 1단계대로 실제로 타일을 옮긴 화면을 만들어 다시 인식하면
-     * (1) 화면에서 읽은 판 세트가 모두 유효하고 (2) 진행 추적이 1단계를 완료로 보고 (3) 계획 이탈로 보지 않아야 한다.
-     */
-    @Test fun executingStepKeepsBoardValid() {
-        val rec = Recognizer()
-        var tried = 0; var bad = 0
-        val n = (System.getenv("SYN_N") ?: "120").toInt()
-        for (seed in 1..n) {
-            val sc = makeScene(seed)
-            if (sc.f != 1.0) continue
-            val r = rec.recognize(sc.img.px, sc.img.w, sc.img.h)
-            val a = com.johun.rummiassist.core.Advisor.advise(r, true, true)
-            val step = a.steps.firstOrNull() ?: continue
-            if (r.board.isEmpty()) continue
-            if (step.blocked) continue
-            if (step.sets.any { it.relaxed }) continue // 게임의 자동 축소 재배치는 그림으로 흉내 낼 수 없음
-            if (com.johun.rummiassist.core.BoardCheck.problem(r.board.map { com.johun.rummiassist.core.BoardCheck.P(it.kind, it.rect.cx, it.rect.cy) },
-                    r.board.first().rect.width, r.board.first().rect.height) != null) continue
-            tried++
-            val img = Img(sc.img.px.clone(), sc.img.w, sc.img.h)
-            val moving = step.sets.flatMap { st -> st.tiles.filter { it.target != null } }
-            for (pt in moving) { // 원래 자리 지우기
-                val sr = pt.screen!!.rect
-                val fillC = if (pt.tile.fromHand) 0xFFDCAF82.toInt() else img.px[(sr.top - 4).coerceAtLeast(0) * img.w + 1695]
-                for (y in maxOf(0, sr.top - 2) until minOf(img.h, sr.bottom + 3)) for (x in maxOf(0, sr.left - 2) until minOf(img.w, sr.right + 3))
-                    img.px[y * img.w + x] = if (pt.tile.fromHand) fillC else img.px[y * img.w + 1695]
+    /** 끝에서 끝까지: 한 번 옮길 때마다 화면을 다시 그리고 다시 인식해, 읽은 판이 실제 판과 같고 안내가 끝까지 이어지는지. */
+    @Test fun executedOnScreen() {
+        val rec = Recognizer(); var turns = 0; var moves = 0
+        for (seed in 1..(System.getenv("SYN_N") ?: "120").toInt()) {
+            val sc = makeScene(seed); if (sc.f != 1.0) continue
+            var r = rec.recognize(sc.img.px, sc.img.w, sc.img.h); if (r.board.isEmpty()) continue
+            val desk = Desk(r, Grid(r).pitch); val guide = Guide(300); var now = 100_000L; val hand = r.hand
+            repeat(2) { guide.frame(r, false, null, now); now += 400 }
+            turns++
+            while (true) {
+                lateinit var v: Guide.View
+                repeat(2) { v = guide.frame(r, true, null, now); now += 400 }
+                if (v.canStop) assertTrue("seed=$seed 멈춰도 된다는데 무효", r.boardSets.all { g -> com.johun.rummiassist.core.Solver.isValidSet(g.map { it.kind }) })
+                desk.follow(v.now ?: break); moves++; now += 2000
+                val img = Img(sc.img.px.clone(), sc.img.w, sc.img.h)
+                for (y in 90 until 1248) for (x in 300 until 1700) if (y < r.rackTop - 25) img.px[y * img.w + x] = s1.px[y * s1.w + 1695]
+                val wb = (sc.wb * desk.scale).roundToInt()
+                for (t in desk.board) drawTile(img, t.rect.cx - wb / 2, t.rect.cy - (wb * 0.74).roundToInt(), wb, t.kind, true)
+                for (t in hand) for (y in t.rect.top - 2 until min(img.h, t.rect.top + (t.rect.width * 1.6).toInt())) for (x in t.rect.left - 2 until t.rect.right + 3) img.px[y * img.w + x] = 0xFFDCAF82.toInt()
+                for (t in desk.hand.sortedBy { it.rect.cy }) drawTile(img, t.rect.left, t.rect.top, t.rect.width, t.kind, true)
+                r = rec.recognize(img.px, img.w, img.h)
+                val want = desk.groups().map { g -> g.map { it.kind } }; val got = r.boardSets.map { g -> g.map { it.kind } }
+                if (want.toSet() != got.toSet()) System.getenv("SYN_SAVE")?.let { saveImg(img, "$it/exec$seed.png") }
+                assertEquals("seed=$seed 타일 폭 $wb", (want - got.toSet()).toString(), (got - want.toSet()).toString())
+                assertEquals("seed=$seed", desk.hand.map { it.kind.toString() }.sorted(), r.hand.map { it.kind.toString() }.sorted())
             }
-            for (pt in moving) {
-                val t = pt.target!!
-                val h = (sc.wb * 1.48).roundToInt()
-                drawTile(img, t.cx - sc.wb / 2, t.cy - h / 2, sc.wb, pt.tile.kind, true)
-            }
-            val r2 = rec.recognize(img.px, img.w, img.h)
-            val invalid = r2.boardSets.filter { !com.johun.rummiassist.core.Solver.isValidSet(it.map { t -> t.kind }) }
-            val prog = com.johun.rummiassist.core.Tracker.track(a, r2)
-            val same = com.johun.rummiassist.core.Tracker.sameTotals(r, r2)
-            val ok = invalid.isEmpty() && moving.all { it in prog.done } && !prog.deviated && same
-            if (!ok) {
-                bad++
-                if (!same) {
-                    val c1 = r.tiles.groupingBy { it.kind }.eachCount(); val c2 = r2.tiles.groupingBy { it.kind }.eachCount()
-                    println("  diff: " + (c1.keys + c2.keys).filter { c1[it] != c2[it] }.joinToString { "$it ${c1[it]}→${c2[it]}" } + " hand ${r.hand.size}→${r2.hand.size} board ${r.board.size}→${r2.board.size}")
-                }
-                for (m in a.moves) if (m !in prog.done && m !in prog.source) println("   lost ${m.tile} park=${m.isPark} step=${a.steps.first { m in it.moves }.number} from=${m.screen?.rect} to=${m.target} via=${m.via}")
-                println("   step1 moves: " + moving.joinToString { "${it.tile}${if (it.isPark) "(임시)" else ""}" } + " | step1.moves: " + step.moves.joinToString { "${it.tile}${if (it.isPark) "(임시)" else ""}" })
-                println("EXEC seed=$seed invalid=${invalid.map { s -> s.map { it.kind } }} done=${prog.done.size}/${moving.size} deviated=${prog.deviated} same=$same")
-                System.getenv("SYN_SAVE")?.let { saveImg(img, "$it/exec$seed.png") }
-            }
+            assertTrue("seed=$seed 끝이 무효", desk.valid())
         }
-        println("execute step1: ${tried - bad}/$tried ok")
-        assertTrue("$bad/$tried executions failed", bad == 0)
+        println("on screen: ${turns}턴, 이동 $moves")
     }
 
     companion object {

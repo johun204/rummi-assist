@@ -22,6 +22,7 @@ class RecognizerTest {
             println("$name x$f ${ms}ms worst=${"%.4f".format(r.tiles.maxOf { it.score })}")
             assertEquals("$name x$f board", truth.first, str(r.board))
             assertEquals("$name x$f hand", truth.second, str(r.hand))
+            assertEquals("$name x$f sets", mapOf("s1.png" to 1, "s2.png" to 7, "s3.png" to 7, "s4.png" to 3)[name], r.boardSets.size)
         }
     }
 }
