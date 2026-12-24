@@ -1,6 +1,7 @@
 package com.johun.rummiassist
 
 import com.johun.rummiassist.core.TimerReader
+import com.johun.rummiassist.core.TurnClock
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.io.File
@@ -59,4 +60,32 @@ class TimerTest {
             assertEquals("$name x0.75", label.toInt(), TimerReader.read(sc.px, sc.w, sc.h))
         }
     }
+
+    /** 내 아바타 둘레의 색 고리: s2·s3 은 내 차례, s1·s4 는 상대 차례 */
+    @Test fun ringShowsMyTurn() {
+        for ((name, mine) in mapOf("s1.png" to false, "s2.png" to true, "s3.png" to true, "s4.png" to false)) for (f in listOf(1.0, 0.75, 1.3)) {
+            val s = scaled(loadImg(name), f)
+            assertEquals("$name x$f", mine, TimerReader.myTurn(s.px, s.w, s.h))
+        }
+    }
+
+    @Test fun clockNeverJumpsBack() {
+        val c = TurnClock(); var t = 0L
+        c.update(false, null, t)
+        assertEquals(true, c.update(true, null, 1000)); assertEquals(30.0, c.left(1000), 0.01)
+        t = 16_000; c.update(true, 14, t); assertEquals(14.0, c.left(t), 0.01)
+        // 5초 남았을 때 숫자를 못 읽어도 16초로 튀지 않는다
+        t = 25_000; assertEquals(false, c.update(true, null, t)); assertEquals(5.0, c.left(t), 0.01)
+        // 한 번 잘못 읽은 숫자는 버리고, 연달아 맞는 숫자는 받아들인다
+        c.update(true, 11, 25_400); assertEquals(4.6, c.left(25_400), 0.01)
+        c.update(true, 11, 25_800); assertEquals(11.0, c.left(25_800), 0.01)
+        // 한 화면만 고리를 놓친 것은 턴이 끝난 게 아니다
+        c.update(false, null, 26_000); assertEquals(false, c.update(true, null, 26_400))
+        c.update(false, null, 27_000); c.update(false, null, 27_400); assertEquals(false, c.mine)
+        // 새 턴: 숫자를 읽을 수 있는 기기이므로 안 보이는 동안은 16초 넘게 남은 것
+        assertEquals(true, c.update(true, null, 40_000)); assertEquals(16.0, c.left(60_000), 0.01)
+    }
+
+    /** 턴 도중에 분석을 켜면 숫자가 나타나기 직전으로 본다 */
+    @Test fun clockStartedMidTurn() { val c = TurnClock(); c.update(true, null, 5000); assertEquals(16.0, c.left(5000), 0.01) }
 }

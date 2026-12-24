@@ -6,7 +6,7 @@ import kotlin.math.min
 /**
  * 내 차례일 때 왼쪽 아래 내 아바타 위에 뜨는 남은 시간(흰 숫자, 예: 16 → 0)을 읽는다.
  * 흰 픽셀(밝고 무채색)의 연결 요소 중 숫자 크기(화면 높이의 3~6%)인 것을 왼→오로 묶어 숫자 템플릿과 비교.
- * 숫자가 없으면(상대 차례) null.
+ * 숫자는 약 16초 이하에서만 뜬다. 안 보이면 null.
  */
 object TimerReader {
     const val GW = 6
@@ -25,6 +25,21 @@ object TimerReader {
     fun read(px: IntArray, w: Int, h: Int): Int? {
         val x0 = 0; val x1 = (w * 0.16).toInt(); val y0 = (h * 0.80).toInt(); val y1 = (h * 0.925).toInt()
         return readDigits(px, w, h, x0, y0, x1, y1, (h * 0.03).toInt(), (h * 0.06).toInt())
+    }
+
+    /**
+     * 내 차례인지: 왼쪽 아래 내 아바타 둘레에 색 고리가 있는지(상대 차례엔 어두운 테두리뿐).
+     * 고리 색이 바뀔 수 있어 색은 가리지 않고, 파란 배경이 아닌 선명한 색이 둘레의 1/8 이상이면 고리로 본다.
+     */
+    fun myTurn(px: IntArray, w: Int, h: Int): Boolean = (77..88).any { r ->
+        (0 until 72).count { k ->
+            val a = k * Math.PI / 36
+            val x = (h * (0.1194 + r / 1000.0 * Math.cos(a))).toInt(); val y = (h * (0.8694 + r / 1000.0 * Math.sin(a))).toInt()
+            if (x !in 0 until w || y !in 0 until h) return@count false
+            val c = px[y * w + x]; val red = (c shr 16) and 255; val green = (c shr 8) and 255; val blue = c and 255
+            val top = max(red, green)
+            top > 110 && top - min(red, min(green, blue)) > 70 && blue < top * 0.85
+        } >= 9
     }
 
     /** 영역 안에서 높이 minH..maxH 인 흰 숫자들을 읽어 정수로. 못 읽으면 null */
