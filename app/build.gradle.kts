@@ -18,8 +18,8 @@ android {
         applicationId = "com.johun.rummiassist"
         minSdk = 30 // AccessibilityService.takeScreenshot
         targetSdk = 36
-        versionCode = 17
-        versionName = "1.14.0"
+        versionCode = 18
+        versionName = "2.0.0"
     }
 
     signingConfigs {
