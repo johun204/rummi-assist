@@ -42,7 +42,7 @@ class Planner(
             var n = 0
             for (i in s.indices) if (s[i] != GAP && (i == 0 || s[i - 1] == GAP)) n++
             from = IntArray(n); to = IntArray(n); ok = BooleanArray(n); can = BooleanArray(n)
-            var g = 0; var h = (left * 31 + right).toLong()
+            var g = 0; var h = 1L
             for (i in s.indices) {
                 h = (h xor s[i].code.toLong()) * -0x61c8864680b583ebL; h = h xor (h ushr 29)
                 if (s[i] == GAP) continue
@@ -287,9 +287,10 @@ class Planner(
         val i = if (to < 0) rows.size.also { rows += null } else to
         val cost = if (n > 1) groupMs else tileMs
         val dst = rows[i]
+        val before = hash
         extra += cost
         set(r, rest); set(i, new); path += Step(r, c, n, to, at, right)
-        search()
+        if (hash != before) search() // 판 구성이 그대로인 이동은 뜻이 없다
         path.removeAt(path.size - 1); set(i, dst); set(r, src)
         if (to < 0) rows.removeAt(i)
         extra -= cost

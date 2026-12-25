@@ -62,6 +62,7 @@ class AssistService : AccessibilityService() {
     private var gesturing = false
     private var touchedAt = 0L
     private var fastFails = 0
+    private var wasFast = false
     private var downs = 0 // 자동으로 끄는 동안 화면에 닿은 횟수(우리 것 포함)
     private var message = ""
     private var paused = false
@@ -347,7 +348,7 @@ class AssistService : AccessibilityService() {
 
     /**
      * 손가락 대신 한 장을 끌거나 버튼(✓, +)을 누른다. 도중에 사용자가 만지면 시스템이 끌던 것을 취소한다.
-     * 빠르게 끌어 보고, 안 옮겨져서 다시 할 때는 천천히 끈다. 빠른 끌기가 두 번 실패하면 그 뒤로는 계속 천천히.
+     * 빠르게 끌어 보고, 안 옮겨져서 다시 할 때는 천천히 끈다. 빠른 끌기가 연달아 두 번 실패하면 그 뒤로는 계속 천천히.
      */
     private fun perform(a: Guide.Act, ox: Int, oy: Int) {
         if (foregroundPackage() != gamePkg) return schedule(LIVE_MS)
@@ -355,8 +356,9 @@ class AssistService : AccessibilityService() {
         fun path(x: Float, y: Float, tx: Float, ty: Float) = Path().apply { moveTo(x, y); lineTo(tx, ty) }
         val to = a.to
         val strokes = if (to == null) listOf(GestureDescription.StrokeDescription(path(x0, y0, x0, y0 + 1), 0, TAP_MS)) else {
-            if (a.retry) fastFails++
-            val (pressMs, dragMs, holdMs) = if (a.retry || fastFails >= 2) SLOW else FAST
+            if (a.retry) fastFails++ else if (wasFast) fastFails = 0 // 앞의 빠른 끌기가 됐으므로 다음으로 넘어온 것
+            wasFast = !a.retry && fastFails < 2
+            val (pressMs, dragMs, holdMs) = if (wasFast) FAST else SLOW
             val x1 = (to.cx + ox).toFloat(); val y1 = (to.cy + oy).toFloat()
             val press = GestureDescription.StrokeDescription(path(x0, y0, x0, y0 + 1), 0, pressMs, true)
             val move = press.continueStroke(path(x0, y0 + 1, x1, y1), 0, dragMs, true)

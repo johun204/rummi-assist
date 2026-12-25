@@ -65,6 +65,36 @@ class GuideTest {
         assertEquals("다 냈어요 — ✓를 누르세요", t.view.text)
     }
 
+    /** 2026-12-25: 타일이 많아 축소된 판. 주황 5 를 마지막 줄 아래 틈에 놓으려다 계속 손패로 돌아오던 화면 */
+    private fun shrunk() = desk(listOf("5:B4 O4 R4|9:K7 K8 K9", "1:B8 B9 B10|5:K5 K6 K7 K8|11:B9 B10 B11|15:K10 O10 R10", "1:K12 B12 R12|5:K1 K2 K3|10:O7 O8 O9|15:K11 K12 K13",
+        "4:O10 O11 O12 O13|9:R1 R2 R3 R4 R5|15:R7 R8 R9", "0:R7 R8 R9 R10|5:R5 K5 O5|9:K13 B13 R13|14:K2 O2 B2", "0:O13 R13 B13|4:K11 O11 R11", "3:B6 R6 O6|15:O1 J O3"),
+        "O5 B4 J B1", pitch = 64.75, w = 62, x0 = 414, y0 = 184, dy = 99)
+    @Test fun shrunkBoardUsesFreeSpaceInside() {
+        for (auto in listOf(false, true)) {
+            val d = shrunk(); val g = Guide(3000).also { it.auto = auto }; val t = Turn(g, d, dragMs = if (auto) 700 else 2800).play()
+            println("shrunk auto=$auto: ${t.moves.map { "${it.text} @${it.to[0].cx},${it.to[0].cy}" }}")
+            assertTrue(d.valid()); println("shrunk 남은 손패 ${d.hand.map { it.kind }}"); assertTrue(d.hand.size < 4)
+        }
+    }
+
+    /** 놓은 자리가 안 먹히면(손패로 돌아옴) 다른 빈 곳에 놓아 보고, 그래도 안 되면 되는 것만 하고 끝낸다 */
+    @Test fun triesOtherSpots() {
+        val d = desk(listOf("0:K6 K7 K8", "0:R4 R5 R6"), "B1 B2 B3 K2"); val g = Guide().also { it.auto = true }; val t = Turn(g, d); hand0 = 4
+        val spots = ArrayList<Rect>()
+        while (true) { t.look(); val a = g.takeAuto() ?: break; assertTrue(t.view.text, t.view.now!!.text == "파랑 1 → 빈 곳"); spots += a.to!!; t.now += 500 }
+        println("spots: ${spots.map { "${it.cx},${it.cy}" }} ${g.pause}")
+        assertEquals(Guide.SPOTS, spots.size); assertEquals("타일이 놓이지 않음", g.pause); assertNotNull("화살표 안내는 남아야 함", t.view.now); assertEquals("서로 다른 자리", spots.size, spots.distinct().size)
+        // 두 번째 자리에서 놓이면 그대로 이어 간다
+        val e = desk(listOf("0:K6 K7 K8", "0:R4 R5 R6"), "B1 B2 B3 K2"); val u = Turn(Guide().also { it.auto = true }, e); u.look(); u.guide.takeAuto()!!; u.now += 500
+        assertEquals(GameButton.Kind.END, auto(u)); assertTrue(e.valid()); assertEquals(1, e.hand.size)
+    }
+
+    /** 내 차례 첫 화면부터 판이 깨져 보이면(타일을 잘못 읽음) 뽑지 않는다 */
+    @Test fun neverDrawsOnMisreadBoard() {
+        val d = desk(listOf("0:K6 K7 K8|5:O1|7:O3"), "R9 B5 K1"); val g = Guide().also { it.auto = true }; val t = Turn(g, d)
+        for (i in 1..6) { t.now += 350; g.frame(d.result(), true, null, t.now, draw); assertNull(g.takeAuto()) }
+    }
+
     // ---- 규칙
 
     @Test fun jokerOnlyToGoOut() {
@@ -192,7 +222,7 @@ class GuideTest {
         val rows = listOf("0:K1 K2 K3 K4 K5 K6 K7 K8 K9 K10 K11 K12", "0:R1 R2 R3 R4 R5 R6 R7 R8 R9 R10 R11 R12", "0:O1 O2 O3 O4 O5 O6 O7 O8 O9 O10 O11 O12", "0:B1 B2 B3 B4|5:B6 B7 B8 B9 B10 B11 B12")
         val d = desk(rows, "B5 K6 R6 O6"); hand0 = 4; val t = Turn(Guide().also { it.auto = true }, d)
         assertEquals(GameButton.Kind.END, auto(t)); assertEquals(listOf("파랑 5"), t.moves.map { it.text.take(4) }); assertNull(t.guide.pause); assertTrue(d.valid())
-        val e = desk(rows, "K6 R6 O6"); hand0 = 3; val u = Turn(Guide().also { it.auto = true }, e)
+        val e = desk(rows.dropLast(1) + "0:B1 B2 B3 B4 B5 B6 B7 B8 B9 B10 B11 B12", "K6 R6 O6"); hand0 = 3; val u = Turn(Guide().also { it.auto = true }, e)
         assertNull(auto(u)); assertEquals("빈 곳을 못 찾음", u.guide.pause)
     }
 
@@ -202,7 +232,7 @@ class GuideTest {
         t.look()
         // 옮겨지지 않는 화면: 같은 이동은 두 번까지만, 두 번째는 다시 하는 것으로 알린다
         assertFalse(g.takeAuto()!!.retry); t.look(); assertTrue(g.takeAuto()!!.retry); t.look(); assertNull(g.takeAuto())
-        assertEquals("같은 조작이 두 번 안 됨", g.pause); assertNotNull("화살표 안내는 남아야 함", t.view.now)
+        assertEquals("같은 조작이 2 번 안 됨", g.pause); assertNotNull("화살표 안내는 남아야 함", t.view.now)
         // 다음 턴에는 다시 움직이고, 화면을 만지면 멈춘다
         repeat(3) { t.now += 400; g.frame(d.result(), false, null, t.now) }
         t.look(); assertNull(g.pause); g.pauseAuto("화면을 만짐"); assertNull(g.takeAuto())

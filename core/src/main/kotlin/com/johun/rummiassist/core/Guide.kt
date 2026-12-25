@@ -41,6 +41,9 @@ class Guide(private val millis: Long = 1000) {
     private var button: GameButton? = null
     /** 이번 턴에 새 세트를 놓을 빈 칸이 없었음(자동일 때): 붙이기만 한다 */
     private var full = false
+    /** 이번 턴에 새 세트를 놓으려다 손패로 되돌아온 자리들. 다음에는 다른 빈 곳에 놓아 본다. */
+    private val bad = ArrayList<Rect>()
+    private var dropped: Rect? = null
     private var time = 0L
     private var pressSeen = 0
     private var pressedAt: Long? = null
@@ -72,8 +75,10 @@ class Guide(private val millis: Long = 1000) {
         // ✓ 나 + 를 누른 뒤에는 턴이 넘어갈 시간을 준다(뽑은 타일을 보고 다시 움직이지 않게)
         if (!autoOn || !stable || !clock.mine || pressedAt?.let { time - it < 2500 } == true) return null
         val a = view.now ?: return press()
-        if (a.to.isEmpty()) { pauseAuto("빈 곳을 못 찾음"); return null }
-        val n = tryAgain(compOf(states[pos]).toString() + a.text) ?: return null
+        if (a.to.isEmpty()) return null
+        val new = drags[pos].anchor == null
+        val n = tryAgain(compOf(states[pos]).toString() + a.text, if (new) SPOTS + 1 else 2) ?: return null
+        dropped = if (new) a.to[0] else null
         movedAt?.let { if (n == 1) autoMs = ((autoMs * 2 + (time - it)) / 3).toInt().coerceIn(600, 4000) }
         movedAt = time
         rest = where.filter { (id, r) -> id !in drags[pos].tiles && r !in handRects }.values.toList()
@@ -84,14 +89,14 @@ class Guide(private val millis: Long = 1000) {
     private fun press(): Act? {
         val b = button?.takeIf { it.kind == view.press } ?: return null
         if (pressSeen < 2) return null
-        val n = tryAgain("${b.kind}") ?: return null
+        val n = tryAgain("${b.kind}", 2) ?: return null
         pressedAt = time
         return Act(Rect(b.x, b.y, b.x, b.y), null, n > 1)
     }
 
-    private fun tryAgain(key: String): Int? {
+    private fun tryAgain(key: String, limit: Int): Int? {
         val n = tries.merge(key, 1, Int::plus)!!
-        if (n > 2) { pauseAuto("같은 조작이 두 번 안 됨"); return null }
+        if (n > limit) { pauseAuto("같은 조작이 $limit 번 안 됨"); return null }
         stable = false; lastSig = "" // 한 뒤의 화면을 새로 확인할 때까지 다음 일을 주지 않는다
         return n
     }
@@ -99,7 +104,7 @@ class Guide(private val millis: Long = 1000) {
     fun frame(rec: Recognizer.Result, ring: Boolean, digits: Int?, now: Long, button: GameButton? = null): View {
         this.button = button; time = now
         if (clock.update(ring || button != null, digits, now)) {
-            startBoard = null; none = true; states = emptyList(); pause = null; tries.clear(); pressedAt = null; movedAt = null; full = false
+            startBoard = null; none = true; states = emptyList(); pause = null; tries.clear(); pressedAt = null; movedAt = null; full = false; bad.clear(); dropped = null
             view = View("분석 중…")
         }
         val sig = rec.tiles.map { "${it.kind}${if (it.inHand) 'h' else 'b'}${it.glyph.cx / 8},${it.glyph.cy / 8}" }.sorted().joinToString()
@@ -145,15 +150,17 @@ class Guide(private val millis: Long = 1000) {
         val already = rec.board.count { !old.remove(it.kind) } > 0
         val count = rec.tiles.groupingBy { it.kind }.eachCount()
         val c = comp(kindsOf(own))
-        val at = states.indices.sortedBy { abs(it - pos) }.firstOrNull { compOf(states[it]) == c } ?: -1
+        val at = states.indices.sortedWith(compareBy({ abs(it - pos) }, { -it })).firstOrNull { compOf(states[it]) == c } ?: -1
+        dropped?.let { if (at == pos && count == total) bad += it; dropped = null } // 판이 그대로면 그 자리에는 놓이지 않은 것
         if (dirty || at < 0 || count != total) { dirty = false; replan(rec, own, already, count, now) } else pos = at
         // 계획을 다 했는데 시간이 남았으면 더 낼 수 있는지 한 번 더 본다
         if (pos == drags.size && pos > 0) replan(rec, own, already, count, now)
         val v = view(rec, own, already, count, now)
-        if (!autoOn || full || v.now?.to?.isEmpty() != true) return v
-        // 자동인데 새 세트를 놓을 빈 칸이 없다: 붙일 수 있는 것만 붙이고 끝낸다. 그것도 없으면 사람에게 맡긴다.
+        if (!autoOn || full || v.now?.to?.isEmpty() != true && bad.size < SPOTS) return v
+        // 자동인데 새 세트를 놓을 빈 칸이 없거나 여러 곳에 놓아 봐도 안 된다: 붙일 수 있는 것만 붙이고 끝낸다. 그것도 없으면 사람에게 맡긴다.
         full = true; replan(rec, own, already, count, now)
-        return if (none && !already) v else view(rec, own, already, count, now)
+        if (none && !already) { pauseAuto(if (bad.size < SPOTS) "빈 곳을 못 찾음" else "타일이 놓이지 않음"); full = false; replan(rec, own, already, count, now) }
+        return view(rec, own, already, count, now)
     }
 
     private fun view(rec: Recognizer.Result, own: List<List<DetectedTile>>, already: Boolean, count: Map<TileKind, Int>, now: Long): View =
@@ -183,7 +190,8 @@ class Guide(private val millis: Long = 1000) {
     private fun show(rec: Recognizer.Result, own: List<List<DetectedTile>>, already: Boolean, now: Long): View? {
         val todo = drags.drop(pos)
         val safe = if (pos > 0) drags[pos - 1].safe else safeNow
-        val draw = View(if (autoOn && !already) "낼 것이 없어 뽑는 중" else "뽑으세요", press = if (already) null else GameButton.Kind.DRAW)
+        val draw = View(if (autoOn && !already) "낼 것이 없어 뽑는 중" else "뽑으세요", // 내 차례에 판이 깨져 보이면 잘못 읽은 것일 수 있으니 뽑지 않는다
+            press = if (already || !valid(rec.boardSets)) null else GameButton.Kind.DRAW)
         fun stop(why: String) = View(why + if (autoOn) " — 턴을 끝내는 중" else " — ✓를 누르세요", canStop = true, press = GameButton.Kind.END)
         if (none) return draw
         if (todo.isEmpty()) return stop("다 냈어요")
@@ -227,7 +235,7 @@ class Guide(private val millis: Long = 1000) {
             // 이 자리에서 완성될 세트가 들어갈 만큼 넓은 곳
             val set = drags.drop(i).first { it.safe }.after.first { d.tiles[0] in it }
             val n = set.indexOf(d.tiles[0])
-            grid.empty(others, n, set.size - 1 - n, from[0])?.let { listOf(it) } ?: emptyList()
+            grid.empty(others, n, set.size - 1 - n, from[0], bad)?.let { listOf(it) } ?: emptyList()
         }
         if (to.any { t -> others.any { grid.overlaps(t, it) } }) return null
         fun name(t: Int) = kinds[t].let { if (it.isJoker) "조커" else "${it.color!!.label} ${it.value}" }
@@ -238,6 +246,8 @@ class Guide(private val millis: Long = 1000) {
     companion object {
         /** 자동으로 한 장 옮기고 확인하는 시간의 첫 추정값. 쓰면서 실제 값으로 바뀐다. */
         const val AUTO_TILE_MS = 1500
+        /** 새 세트의 첫 타일이 놓이지 않을 때 바꿔 가며 시도할 자리 수 */
+        const val SPOTS = 3
     }
 }
 
@@ -281,37 +291,42 @@ class Grid(private val rec: Recognizer.Result) {
         return out
     }
 
-    /** 왼쪽 l 칸, 오른쪽 r 칸이 더 비어 있는 빈 칸. 그만큼 넓은 곳이 없으면 가장 넓은 곳, 빈 칸이 아예 없으면 null. */
-    fun empty(tiles: List<Rect>, l: Int, r: Int, near: Rect): Rect? {
+    /**
+     * 새 세트의 첫 타일을 놓을 빈 칸. 왼쪽 l 칸, 오른쪽 r 칸이 더 비어 있는 곳, 없으면 가장 넓은 곳
+     * (모자라는 칸은 게임이 옆 세트를 밀어 만들어 준다). 옆 세트와 한 칸은 띄운다: 닿으면 한 묶음으로 붙어 버린다. 없으면 null.
+     */
+    fun empty(tiles: List<Rect>, l: Int, r: Int, near: Rect, bad: List<Rect> = emptyList()): Rect? {
         val x0 = minOf(rec.width * 0.165, tiles.minOfOrNull { it.left }?.toDouble() ?: 1e9) + w / 2.0
         val x1 = maxOf(rec.width * 0.85, tiles.maxOfOrNull { it.right }?.toDouble() ?: 0.0) - w / 2.0
         val y0 = (minOf(rec.height * 0.10, tiles.minOfOrNull { it.top }?.toDouble() ?: 1e9) + h / 2.0).toInt()
-        val y1 = (rec.rackTop - h * 0.55).toInt()
+        val y1 = (maxOf(rec.height * BOTTOM, tiles.maxOfOrNull { it.bottom }?.toDouble() ?: 0.0) - h / 2.0).toInt()
         val lines = tiles.map { it.cy }.distinct()
-        val ys = (lines.flatMap { y -> (-8..8).map { y + (it * h * 1.04).roundToInt() } } + (y0..maxOf(y0, y1) step maxOf(1, h / 4))).filter { it in y0..y1 }.distinct()
+        val ys = (lines.flatMap { y -> (-8..8).map { y + (it * h * 1.08).roundToInt() } } + (y0..maxOf(y0, y1) step maxOf(1, h / 4))).filter { it in y0..y1 }.distinct()
         // 다른 줄과 어중간하게 어긋나면 어느 줄에 놓은 것인지 애매하다. 나란하거나 한 줄 넘게 떨어진 높이를 먼저 쓴다.
         val (clean, rough) = ys.partition { y -> lines.all { abs(it - y) < h * 0.1 || abs(it - y) > h * 0.95 } }
-        return spot(clean, tiles, l, r, near, x0, x1) ?: spot(rough, tiles, l, r, near, x0, x1)
-    }
-
-    private fun spot(ys: List<Int>, tiles: List<Rect>, l: Int, r: Int, near: Rect, x0: Double, x1: Double): Rect? {
-        var best: Rect? = null; var score = -1e9
-        for (y in ys) {
-            val row = tiles.filter { abs(it.cy - y) < h * 0.95 }
-            var x = x0
-            while (x <= x1 + pitch * 0.1) {
-                // 옆 세트와 한 칸은 띄워야 다른 세트로 남는다
-                val a = minOf((x - (row.filter { it.cx <= x }.maxOfOrNull { it.cx } ?: -99999)) / pitch - 2, (x - x0) / pitch)
-                val b = minOf(((row.filter { it.cx > x }.minOfOrNull { it.cx } ?: 99999) - x) / pitch - 2, (x1 - x) / pitch)
-                if (a > -0.1 && b > -0.1) {
-                    val s = minOf(a, l.toDouble()) + minOf(b, r.toDouble()) - hypot(x - near.cx, (y - near.cy).toDouble()) / rec.width * 0.2
-                    if (s > score) { score = s; best = cell(x, y) }
+        for (rows in listOf(clean, rough)) {
+            var best: Rect? = null; var score = -1e9
+            for (y in rows) {
+                val row = tiles.filter { abs(it.cy - y) < h * 0.95 }
+                var x = x0
+                while (x <= x1 + pitch * 0.1) {
+                    val a = minOf((x - (row.filter { it.cx <= x }.maxOfOrNull { it.cx } ?: -99999)) / pitch - 2, (x - x0) / pitch)
+                    val b = minOf(((row.filter { it.cx > x }.minOfOrNull { it.cx } ?: 99999) - x) / pitch - 2, (x1 - x) / pitch)
+                    if (a > -0.1 && b > -0.1 && bad.none { abs(it.cx - x) < pitch * 3 && abs(it.cy - y) < h * 0.75 }) {
+                        val s = minOf(a, l.toDouble()) + minOf(b, r.toDouble()) - hypot(x - near.cx, (y - near.cy).toDouble()) / rec.width * 0.2
+                        if (s > score) { score = s; best = cell(x, y) }
+                    }
+                    x += pitch / 2
                 }
-                x += pitch / 2
             }
+            best?.let { return it }
         }
-        return best
+        return null
     }
 
-    private companion object { val ALL = TileColor.entries.flatMap { c -> (1..13).map { TileKind.of(c, it) } } }
+    private companion object {
+        val ALL = TileColor.entries.flatMap { c -> (1..13).map { TileKind.of(c, it) } }
+        /** 판의 아래쪽 끝(화면 높이 비율). 실제 캡처에서 축척과 상관없이 0.66. 그 아래 받침대까지의 틈에 놓으면 손패로 돌아온다. */
+        const val BOTTOM = 0.67
+    }
 }
