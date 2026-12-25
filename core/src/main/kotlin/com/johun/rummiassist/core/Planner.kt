@@ -16,6 +16,8 @@ class Planner(
     private val board: List<List<TileKind?>>, private val hand: List<TileKind>,
     private val room: List<Pair<Int, Int>> = board.map { FREE to FREE },
     private val tileMs: Int = TILE_MS, private val groupMs: Int = GROUP_MS,
+    /** false 면 빈 곳에 새로 놓지 않는다(판이 꽉 찼을 때) */
+    private val newRows: Boolean = true,
 ) {
     /**
      * tiles 를 anchor 타일 바로 옆(right 면 오른쪽)에 놓는다. anchor 가 null 이면 빈 곳에 새로 놓는다.
@@ -199,7 +201,7 @@ class Planner(
         if (broken > 0) return repair()
         if (played < quota) {
             for (x in left.indices) if (left[x] > 0) eachGroup { r, row, g -> attachHand(x, r, row, g) }
-            for (x in left.indices) if (left[x] > 0) fromHand(x, -1, 0, true)
+            if (newRows) for (x in left.indices) if (left[x] > 0) fromHand(x, -1, 0, true)
         }
         if (level - extra < tileMs) return
         eachGroup { r, row, g -> for (c in row.from[g] until row.to[g]) attachBoard(r, c, 1, except = g) }
@@ -233,7 +235,7 @@ class Planner(
                 if (n > 1 && spare >= groupMs) attachBoard(r, a, n, except = g, onlyOk = true)
                 // 규칙에 맞을 수 없는 묶음(잘못 놓은 타일이 낀 것)은 한 장을 따로 빼거나 반대쪽 끝으로 옮긴다
                 if (!row.can[g]) for (c in a until a + n) {
-                    fromBoard(r, c, 1, -1, 0, true)
+                    if (newRows) fromBoard(r, c, 1, -1, 0, true)
                     if (c > a && c == a + n - 1) fromBoard(r, c, 1, r, a, false)
                     if (c == a) fromBoard(r, c, 1, r, a + n - 1, true)
                 }
@@ -398,13 +400,17 @@ class Planner(
          */
         fun forTurn(
             board: List<List<TileKind?>>, hand: List<TileKind>, room: List<Pair<Int, Int>>, ms: Int, meldDone: Boolean, already: Boolean,
-            tileMs: Int = TILE_MS, groupMs: Int = GROUP_MS, millis: Long = 700,
+            tileMs: Int = TILE_MS, groupMs: Int = GROUP_MS, millis: Long = 700, newRows: Boolean = true,
         ): Plan? {
             val points = if (meldDone) 0 else 30
             if (hand.any { it.isJoker } && hand.size * tileMs <= ms)
-                Planner(board, hand, room, tileMs, groupMs).solve(ms, points, already, atLeast = hand.size, millis = millis)?.let { return it }
+                Planner(board, hand, room, tileMs, groupMs, newRows).solve(ms, points, already, atLeast = hand.size, millis = millis)?.let { return it }
             // 조커가 빠져도 타일 번호가 밀리지 않게 손패를 그대로 두고 쓰지 못하게만 한다
-            return Planner(board, hand, room, tileMs, groupMs).solve(ms, points, already, millis = millis, useJoker = false)
+            val p = Planner(board, hand, room, tileMs, groupMs, newRows)
+            p.solve(ms, points, already, millis = millis, useJoker = false)?.let { return it }
+            // 다 살펴보지 못해서 못 찾은 것이면, 시간이 넉넉할 때 한 번 더 오래 찾아보고 포기한다
+            if (!p.timedOut || ms < 15000) return null
+            return Planner(board, hand, room, tileMs, groupMs, newRows).solve(ms, points, already, millis = millis * 3, useJoker = false)
         }
 
         private const val JOKER = 52

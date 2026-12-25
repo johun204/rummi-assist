@@ -2,7 +2,7 @@ package com.johun.rummiassist.core
 
 import kotlin.math.abs
 
-/** 내 차례인지와 남은 시간. 숫자는 약 16초부터 보이므로 턴 시작은 아바타 테두리로 안다. */
+/** 내 차례인지와 남은 시간. 숫자가 약 16초부터만 보이는 판도 있어(온라인 대전은 처음부터) 턴 시작은 버튼과 아바타 고리로 안다. */
 class TurnClock {
     var turnSeconds = 30
     var mine = false; private set
@@ -17,10 +17,10 @@ class TurnClock {
     private var digitsWork = false
 
     /** 새 턴이 시작됐으면 true */
-    fun update(ring: Boolean, digits: Int?, now: Long): Boolean {
+    fun update(signal: Boolean, digits: Int?, now: Long): Boolean {
         if (now - seenAt > 40_000) { mine = false; first = true } // 분석을 껐다 켠 사이 턴이 지나갔다
         seenAt = now
-        if (!ring && digits == null) { first = false; if (++off >= 2) mine = false; return false }
+        if (!signal && digits == null) { first = false; if (++off >= 2) mine = false; return false }
         off = 0
         val started = !mine
         if (started) {

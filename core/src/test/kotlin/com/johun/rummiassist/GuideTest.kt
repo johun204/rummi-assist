@@ -134,27 +134,88 @@ class GuideTest {
 
     // ---- 자동으로 내기
 
-    @Test fun autoMovesOneTileAtATime() {
-        val d = desk(listOf("0:K3 K4 K5 K6 K7 K8", "0:R4 R5 R6"), "K5 R7 B1 B2 B3")
-        val g = Guide().also { it.auto = true }; val t = Turn(g, d); t.look(); var n = 0
-        while (true) { val a = g.takeAuto() ?: break; assertEquals(1, a.from.size); assertNull("확인 전에 또 옮김", g.takeAuto()); d.follow(a); n++; t.now += 1500; t.look() }
-        println("auto: ${n}번 ${t.view.text}")
-        assertTrue(d.valid()); assertEquals(0, d.hand.size); assertNull(g.pause)
+    private val draw = GameButton(GameButton.Kind.DRAW, 1816, 895)
+    private val end = GameButton(GameButton.Kind.END, 1808, 1068)
+
+    /** 자동으로 한 턴: 옮길 때마다 화면을 [look] 번 보고, 버튼을 누르면 끝낸다. 누른 버튼을 돌려준다. */
+    private fun auto(t: Turn, look: Int = 5): GameButton.Kind? {
+        while (true) {
+            var act: Guide.Act? = null
+            for (i in 1..look) {
+                t.now += 350; t.view = t.guide.frame(t.desk.result(), true, null, t.now, if (t.desk.hand.size < hand0) end else draw)
+                act = t.guide.takeAuto() ?: continue; break
+            }
+            val a = act ?: return null
+            assertNull("확인 전에 또 함", t.guide.takeAuto())
+            if (a.to == null) return listOf(draw, end).first { it.x == a.from.cx && it.y == a.from.cy }.kind
+            assertEquals(1, t.view.now!!.from.size); assertEquals(t.view.now!!.from[0], a.from)
+            t.desk.follow(t.view.now!!); t.moves += t.view.now!!; t.now += 250
+        }
+    }
+    private var hand0 = 0
+
+    @Test fun autoPlaysThenEndsTurn() {
+        val d = desk(listOf("0:K3 K4 K5 K6 K7 K8", "0:R4 R5 R6"), "K5 R7 B1 B2 B3"); hand0 = 5
+        val t = Turn(Guide().also { it.auto = true }, d); val from = t.now
+        assertEquals(GameButton.Kind.END, auto(t))
+        println("auto: ${t.moves.size}번, ${(t.now - from) / 1000.0}초, ${t.view.text}")
+        assertTrue(d.valid()); assertEquals(0, d.hand.size); assertNull(t.guide.pause)
+        // 예상한 판이 되면 화면을 한 번만 보고 다음으로 간다(옮기기 250 + 화면 350)
+        assertTrue((t.now - from) <= t.moves.size * 600 + 2000)
+        // 누른 직후에는 아무것도 하지 않는다
+        t.now += 350; t.guide.frame(d.result(), true, null, t.now, end); t.now += 350; t.guide.frame(d.result(), true, null, t.now, end); assertNull(t.guide.takeAuto())
+    }
+
+    @Test fun autoDraws() {
+        val d = desk(listOf("0:K6 K7 K8"), "R1 B5 O9"); hand0 = 3
+        val t = Turn(Guide().also { it.auto = true }, d)
+        assertEquals(GameButton.Kind.DRAW, auto(t)); assertEquals(0, t.moves.size)
+        // 뽑은 타일이 보여도 턴이 넘어가기 전에 움직이지 않는다
+        d.hand += tile("K9", 900, 1005, true)
+        for (i in 1..4) { t.now += 350; t.guide.frame(d.result(), true, null, t.now, draw); assertNull(t.guide.takeAuto()) }
+        // 버튼이 안 보이거나 자동이 꺼져 있으면 누르지 않는다
+        for (on in listOf(true, false)) {
+            val g = Guide().also { it.auto = on }; val u = Turn(g, desk(listOf("0:K6 K7 K8"), "R1 B5 O9"))
+            for (i in 1..5) { u.now += 350; g.frame(u.desk.result(), true, null, u.now, if (on) null else draw); assertNull(g.takeAuto()) }
+        }
+    }
+
+    /** 손패를 냈는데 판이 깨졌고 고칠 시간이 없으면, 뽑기도 턴 끝내기도 누르지 않는다 */
+    @Test fun autoNeverEndsOnBrokenBoard() {
+        val d = desk(listOf("0:K6 K7 K8"), "R1 B5 O9"); val g = Guide().also { it.auto = true }; val t = Turn(g, d); t.look()
+        val r1 = d.hand.first(); d.hand.remove(r1); d.board += tile("R1", 1200, 600)
+        for (b in listOf(draw, end)) for (i in 1..5) { t.now += 350; val v = g.frame(d.result(), true, null, t.now, b); assertFalse(v.canStop); assertNull(g.takeAuto()) }
+    }
+
+    /** 새 세트를 놓을 빈 칸이 없는 판: 붙일 것만 붙이고 턴을 끝낸다. 붙일 것도 없으면 뽑지 않고 사람에게 맡긴다. */
+    @Test fun autoOnFullBoard() {
+        val rows = listOf("0:K1 K2 K3 K4 K5 K6 K7 K8 K9 K10 K11 K12", "0:R1 R2 R3 R4 R5 R6 R7 R8 R9 R10 R11 R12", "0:O1 O2 O3 O4 O5 O6 O7 O8 O9 O10 O11 O12", "0:B1 B2 B3 B4|5:B6 B7 B8 B9 B10 B11 B12")
+        val d = desk(rows, "B5 K6 R6 O6"); hand0 = 4; val t = Turn(Guide().also { it.auto = true }, d)
+        assertEquals(GameButton.Kind.END, auto(t)); assertEquals(listOf("파랑 5"), t.moves.map { it.text.take(4) }); assertNull(t.guide.pause); assertTrue(d.valid())
+        val e = desk(rows, "K6 R6 O6"); hand0 = 3; val u = Turn(Guide().also { it.auto = true }, e)
+        assertNull(auto(u)); assertEquals("빈 곳을 못 찾음", u.guide.pause)
     }
 
     @Test fun autoStops() {
         val d = desk(listOf("0:K6 K7 K8"), "K9 B1"); val g = Guide().also { it.auto = true }; val t = Turn(g, d)
         assertNull("상대 차례에 움직임", g.takeAuto())
         t.look()
-        // 옮겨지지 않는 화면: 같은 이동은 두 번까지만
-        assertNotNull(g.takeAuto()); t.look(); assertNotNull(g.takeAuto()); t.look(); assertNull(g.takeAuto())
-        assertEquals("같은 이동이 두 번 안 됨", g.pause); assertNotNull("화살표 안내는 남아야 함", t.view.now)
+        // 옮겨지지 않는 화면: 같은 이동은 두 번까지만, 두 번째는 다시 하는 것으로 알린다
+        assertFalse(g.takeAuto()!!.retry); t.look(); assertTrue(g.takeAuto()!!.retry); t.look(); assertNull(g.takeAuto())
+        assertEquals("같은 조작이 두 번 안 됨", g.pause); assertNotNull("화살표 안내는 남아야 함", t.view.now)
         // 다음 턴에는 다시 움직이고, 화면을 만지면 멈춘다
         repeat(3) { t.now += 400; g.frame(d.result(), false, null, t.now) }
         t.look(); assertNull(g.pause); g.pauseAuto("화면을 만짐"); assertNull(g.takeAuto())
         g.auto = false; t.look(); assertNull(g.takeAuto()); assertNotNull(t.view.now)
         // 멈출 수 있는 곳까지 갈 시간이 없으면 시작하지 않는다
-        val late = Guide().also { it.auto = true; it.clock.turnSeconds = 6 }; Turn(late, d).look(); assertNull(late.takeAuto())
+        val late = Guide().also { it.auto = true; it.clock.turnSeconds = 3 }; Turn(late, d).look(); assertNull(late.takeAuto())
+    }
+
+    /** 고리와 숫자를 못 읽어도 버튼이 밝으면 내 차례 */
+    @Test fun buttonMeansMyTurn() {
+        val d = desk(listOf("0:K6 K7 K8"), "K9 B1"); val g = Guide(); val t = Turn(g, d)
+        repeat(2) { t.now += 50; t.view = g.frame(d.result(), false, null, t.now, draw) }
+        assertEquals("검정 9 → 검정 8 오른쪽", t.view.now?.text)
     }
 
     // ---- 무작위 판을 화살표대로
@@ -169,7 +230,7 @@ class GuideTest {
             val dy = (w * 1.53).toInt(); if (dy * rows.size > 790) continue
             val d = desk(rows, h.joinToString(" "), pitch.toDouble(), w, x0 = 380, y0 = 100 + w, dy = dy)
             val g = Guide(300); if (seed % 3 == 0) g.auto = true
-            val t = Turn(g, d, dragMs = if (g.auto) 2000 else 2800).play { if (r.nextInt(4) == 0) d.rescale(0.95, 20.0, 5.0) }
+            val t = Turn(g, d, dragMs = if (g.auto) 1200 else 2800).play { if (r.nextInt(4) == 0) d.rescale(0.95, 20.0, 5.0) }
             assertTrue("seed $seed 끝이 무효", d.valid())
             turns++; moves += t.moves.size; groups += t.moves.count { it.from.size > 1 }; played += h.size - d.hand.size
             if (g.auto) assertEquals(0, t.moves.count { it.from.size > 1 })

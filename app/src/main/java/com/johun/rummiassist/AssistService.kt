@@ -29,6 +29,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import com.johun.rummiassist.core.GameButton
 import com.johun.rummiassist.core.Guide
 import com.johun.rummiassist.core.Recognizer
 import com.johun.rummiassist.core.TimerReader
@@ -52,7 +53,7 @@ class AssistService : AccessibilityService() {
     private val guide = Guide().apply { onMeldDone = { main.post { prefs.edit().putBoolean(KEY_MELD, true).apply() } } }
     private var lastHash = 0L
     private var lastRead: Read? = null
-    private class Read(val rec: Recognizer.Result, val ring: Boolean, val digits: Int?)
+    private class Read(val rec: Recognizer.Result, val ring: Boolean, val digits: Int?, val button: GameButton?)
 
     // 메인 스레드 전용
     private var arrows: ArrowView? = null
@@ -60,6 +61,7 @@ class AssistService : AccessibilityService() {
     private var live = false
     private var gesturing = false
     private var touchedAt = 0L
+    private var fastFails = 0
     private var downs = 0 // 자동으로 끄는 동안 화면에 닿은 횟수(우리 것 포함)
     private var message = ""
     private var paused = false
@@ -272,8 +274,8 @@ class AssistService : AccessibilityService() {
 
     private fun overlaysVisible(v: Boolean) { arrows?.visibility = if (v) View.VISIBLE else View.INVISIBLE; bar?.visible(v) }
 
-    /** empty: 타일이 하나도 없는 화면(메뉴 등), move: 지금 자동으로 끌 것 */
-    private class Result(val empty: Boolean, val view: Guide.View, val move: Guide.Arrow?, val pause: String?)
+    /** empty: 타일이 하나도 없는 화면(메뉴 등), act: 지금 자동으로 할 일 */
+    private class Result(val empty: Boolean, val view: Guide.View, val act: Guide.Act?, val pause: String?)
 
     private fun callback(ox: Int, oy: Int, fullScreen: Boolean) = object : TakeScreenshotCallback {
         override fun onSuccess(result: ScreenshotResult) {
@@ -285,7 +287,7 @@ class AssistService : AccessibilityService() {
             if (fullScreen) main.post { overlaysVisible(true) }
             val out = runCatching {
                 val r = read(if (fullScreen) upright(copy!!) else copy!!)
-                val v = guide.frame(r.rec, r.ring, r.digits, now)
+                val v = guide.frame(r.rec, r.ring, r.digits, now, r.button)
                 Result(r.rec.tiles.isEmpty(), v, guide.takeAuto(), guide.pause)
             }.getOrNull()
             main.post {
@@ -298,7 +300,7 @@ class AssistService : AccessibilityService() {
             main.post {
                 if (fullScreen) overlaysVisible(true)
                 when (errorCode) {
-                    ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> schedule(LIVE_MS)
+                    ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> schedule(60)
                     ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> { message = "게임이 화면 캡처를 막고 있어요"; showBar(); schedule(2000) }
                     else -> { if (!fullScreen) windowCapture = false; schedule(LIVE_MS) } // 창 캡처가 안 되는 기기면 전체 화면으로
                 }
@@ -315,7 +317,7 @@ class AssistService : AccessibilityService() {
         var i = 0
         while (i < px.size) { hash = hash * 31 + px[i]; i += 97 }
         lastRead?.let { if (hash == lastHash) return it }
-        return Read(recognizer.recognize(px, w, h), TimerReader.myTurn(px, w, h), TimerReader.read(px, w, h)).also { lastHash = hash; lastRead = it }
+        return Read(recognizer.recognize(px, w, h), TimerReader.myTurn(px, w, h), TimerReader.read(px, w, h), GameButton.read(px, w, h)).also { lastHash = hash; lastRead = it }
     }
 
     /** 캡처가 현재 화면 방향과 가로/세로가 다르면 화면 방향으로 돌린다. */
@@ -335,39 +337,50 @@ class AssistService : AccessibilityService() {
         paused = r.pause != null
         message = listOfNotNull(v.seconds?.let { "⏱$it" }, v.text, r.pause?.takeIf { v.seconds != null }).joinToString(" · ")
         showBar(); showArrows(v, ox, oy)
-        // 이 화면을 계산하는 사이에 자동을 껐거나 화면을 만졌으면 끌지 않는다
-        val go = r.move != null && prefs.getBoolean(KEY_AUTO, false) && SystemClock.uptimeMillis() - touchedAt > 2000
-        if (go) drag(r.move!!, ox, oy) else schedule(if (windowCapture) LIVE_MS else 1000)
+        // 이 화면을 계산하는 사이에 자동을 껐거나 화면을 만졌으면 움직이지 않는다
+        val auto = prefs.getBoolean(KEY_AUTO, false)
+        if (r.act != null && auto && SystemClock.uptimeMillis() - touchedAt > 2000) perform(r.act, ox, oy)
+        else schedule(if (!windowCapture) 1000 else if (auto && v.seconds != null) AUTO_LIVE_MS else LIVE_MS)
     }
 
     // ------------------------------------------------------------ 자동으로 내기
 
-    /** 손가락 대신 한 장을 끈다. 도중에 사용자가 만지면 시스템이 끌던 것을 취소한다. 턴 종료(✓)와 뽑기(+)는 누르지 않는다. */
-    private fun drag(a: Guide.Arrow, ox: Int, oy: Int) {
+    /**
+     * 손가락 대신 한 장을 끌거나 버튼(✓, +)을 누른다. 도중에 사용자가 만지면 시스템이 끌던 것을 취소한다.
+     * 빠르게 끌어 보고, 안 옮겨져서 다시 할 때는 천천히 끈다. 빠른 끌기가 두 번 실패하면 그 뒤로는 계속 천천히.
+     */
+    private fun perform(a: Guide.Act, ox: Int, oy: Int) {
         if (foregroundPackage() != gamePkg) return schedule(LIVE_MS)
-        val x0 = (a.from[0].cx + ox).toFloat(); val y0 = (a.from[0].cy + oy).toFloat()
-        val x1 = (a.to[0].cx + ox).toFloat(); val y1 = (a.to[0].cy + oy).toFloat()
+        val x0 = (a.from.cx + ox).toFloat(); val y0 = (a.from.cy + oy).toFloat()
         fun path(x: Float, y: Float, tx: Float, ty: Float) = Path().apply { moveTo(x, y); lineTo(tx, ty) }
-        val press = GestureDescription.StrokeDescription(path(x0, y0, x0, y0 + 1), 0, PRESS_MS, true)
-        val move = press.continueStroke(path(x0, y0 + 1, x1, y1), 0, DRAG_MS, true)
-        val hold = move.continueStroke(path(x1, y1, x1, y1 + 1), 0, HOLD_MS, false)
+        val to = a.to
+        val strokes = if (to == null) listOf(GestureDescription.StrokeDescription(path(x0, y0, x0, y0 + 1), 0, TAP_MS)) else {
+            if (a.retry) fastFails++
+            val (pressMs, dragMs, holdMs) = if (a.retry || fastFails >= 2) SLOW else FAST
+            val x1 = (to.cx + ox).toFloat(); val y1 = (to.cy + oy).toFloat()
+            val press = GestureDescription.StrokeDescription(path(x0, y0, x0, y0 + 1), 0, pressMs, true)
+            val move = press.continueStroke(path(x0, y0 + 1, x1, y1), 0, dragMs, true)
+            listOf(press, move, move.continueStroke(path(x1, y1, x1, y1 + 1), 0, holdMs, false))
+        }
         gesturing = true; downs = 0
-        bar?.touchable(false)
+        val covered = bar?.covers(x0, y0) == true
+        if (covered) bar?.touchable(false)
         fun end(cancelled: Boolean) {
             gesturing = false
-            bar?.touchable(true)
+            if (covered) bar?.touchable(true)
             if (cancelled) worker.execute { guide.pauseAuto("화면을 만짐") }
             schedule(SETTLE_MS)
         }
-        fun send(strokes: List<GestureDescription.StrokeDescription>) {
-            if (strokes.isEmpty()) return end(false)
-            val ok = dispatchGesture(GestureDescription.Builder().addStroke(strokes[0]).build(), object : GestureResultCallback() {
-                override fun onCompleted(g: GestureDescription?) = send(strokes.drop(1))
+        fun send(i: Int) {
+            if (i == strokes.size) return end(false)
+            val ok = dispatchGesture(GestureDescription.Builder().addStroke(strokes[i]).build(), object : GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) = send(i + 1)
                 override fun onCancelled(g: GestureDescription?) = end(true)
             }, main)
             if (!ok) end(true)
         }
-        main.postDelayed({ if (live) send(listOf(press, move, hold)) else end(false) }, 60) // 창이 터치를 통과시키도록 바뀔 시간
+        // 우리 창이 그 자리를 덮고 있으면 터치를 통과시키도록 바뀔 시간을 준다
+        main.postDelayed({ if (live) send(0) else end(false) }, if (covered) 60 else 0)
     }
 
     /**
@@ -397,11 +410,15 @@ class AssistService : AccessibilityService() {
         /** 실시간 캡처 간격(시스템 제한 약 0.33초) */
         private const val LIVE_MS = 400L
 
-        // 자동 끌기(ms): 누르기, 옮기기, 놓기 전 멈추기, 놓은 뒤 게임이 정리할 시간
-        private const val PRESS_MS = 80L
-        private const val DRAG_MS = 450L
-        private const val HOLD_MS = 120L
-        private const val SETTLE_MS = 300L
+        /** 자동으로 내는 동안의 캡처 간격 */
+        private const val AUTO_LIVE_MS = 340L
+
+        // 자동 끌기(ms): 누르기, 옮기기, 놓기 전 멈추기. SLOW 는 실제 게임에서 옮겨지는 것을 확인한 속도
+        private val FAST = Triple(40L, 150L, 60L)
+        private val SLOW = Triple(80L, 450L, 120L)
+        private const val TAP_MS = 60L
+        /** 놓은 뒤 게임이 타일을 제자리에 붙일 시간 */
+        private const val SETTLE_MS = 120L
 
         /** 설정. 처음 열 때 예전 버전의 값을 정리한다(잘못된 기본값이던 15초 → 30초). */
         fun prefs(c: Context): SharedPreferences = c.getSharedPreferences("settings", Context.MODE_PRIVATE).also { p ->

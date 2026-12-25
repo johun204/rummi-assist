@@ -1,5 +1,6 @@
 package com.johun.rummiassist
 
+import com.johun.rummiassist.core.GameButton
 import com.johun.rummiassist.core.TimerReader
 import com.johun.rummiassist.core.TurnClock
 import org.junit.Assert.assertEquals
@@ -67,6 +68,21 @@ class TimerTest {
             val s = scaled(loadImg(name), f)
             assertEquals("$name x$f", mine, TimerReader.myTurn(s.px, s.w, s.h))
         }
+    }
+
+    /** 온라인 대전 캡처에서 잘라낸 오른쪽 아래 버튼(1700,700)을 원래 자리에 붙여 읽는다 */
+    @Test fun readsButtons() {
+        val base = loadImg("s1.png")
+        for ((name, want) in listOf("draw" to GameButton(GameButton.Kind.DRAW, 1816, 895), "end" to GameButton(GameButton.Kind.END, 1808, 1068), "none" to null)) {
+            val b = loadImg("button/$name.png"); val s = Img(base.px.clone(), base.w, base.h)
+            for (y in 0 until b.h) for (x in 0 until b.w) s.px[(700 + y) * s.w + 1700 + x] = b.px[y * b.w + x]
+            for (f in listOf(1.0, 0.75, 1.3)) {
+                val i = scaled(s, f); val got = GameButton.read(i.px, i.w, i.h)
+                assertEquals("$name x$f", want?.kind, got?.kind)
+                if (want != null) { assertEquals(want.x * f, got!!.x.toDouble(), 6.0); assertEquals(want.y * f, got.y.toDouble(), 6.0) }
+            }
+        }
+        for ((name, mine) in mapOf("s1.png" to false, "s2.png" to true, "s3.png" to true, "s4.png" to false)) loadImg(name).let { assertEquals(name, mine, GameButton.read(it.px, it.w, it.h) != null) }
     }
 
     @Test fun clockNeverJumpsBack() {

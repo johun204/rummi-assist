@@ -15,7 +15,13 @@ import kotlin.math.roundToInt
 class Guide(private val millis: Long = 1000) {
     /** 옮길 타일들의 지금 자리와 놓을 자리. to 가 비었으면 가리킬 빈 곳이 없음(게임이 자리를 만들어 줌) */
     class Arrow(val from: List<Rect>, val to: List<Rect>, val text: String)
-    class View(val text: String, val seconds: Int? = null, val canStop: Boolean = false, val now: Arrow? = null, val next: Arrow? = null)
+    /** press: 더 옮길 것이 없을 때 누를 버튼 */
+    class View(
+        val text: String, val seconds: Int? = null, val canStop: Boolean = false, val now: Arrow? = null, val next: Arrow? = null,
+        val press: GameButton.Kind? = null,
+    )
+    /** 자동으로 할 일. to 가 null 이면 그 자리를 누르기만 한다. retry: 같은 일을 다시 하는 것(앞에서 안 됐음) */
+    class Act(val from: Rect, val to: Rect?, val retry: Boolean)
 
     val clock = TurnClock()
     var meldDone = true; set(v) { field = v; dirty = true }
@@ -32,6 +38,17 @@ class Guide(private val millis: Long = 1000) {
     private var stable = false
     private var dirty = false
     private val tries = HashMap<String, Int>()
+    private var button: GameButton? = null
+    /** 이번 턴에 새 세트를 놓을 빈 칸이 없었음(자동일 때): 붙이기만 한다 */
+    private var full = false
+    private var time = 0L
+    private var pressSeen = 0
+    private var pressedAt: Long? = null
+    /** 자동으로 옮긴 때와, 그때 판에 남아 있던 다른 타일들 */
+    private var movedAt: Long? = null
+    private var rest = emptyList<Rect>()
+    /** 자동으로 한 장 옮기고 확인하는 데 실제로 걸리는 시간. 옮길 때마다 고쳐 잰다. */
+    private var autoMs = AUTO_TILE_MS
 
     /** 내 차례 첫 화면의 판(이번 턴에 낸 타일을 알려고)과 손패 장수 */
     private var startBoard: List<List<TileKind>>? = null
@@ -46,27 +63,47 @@ class Guide(private val millis: Long = 1000) {
     private var total = emptyMap<TileKind, Int>()
     private var pos = 0
     private var where = HashMap<Int, Rect>()
+    private var handRects = emptySet<Rect>()
 
     fun pauseAuto(why: String) { if (autoOn) pause = why }
 
-    /** 자동으로 옮길 다음 이동. 같은 판에서 같은 이동이 두 번 안 되면 멈춘다. */
-    fun takeAuto(): Arrow? {
-        val a = view.now ?: return null
-        if (!autoOn || !stable || !clock.mine) return null
+    /** 지금 자동으로 할 일. 같은 판에서 같은 일이 두 번 안 되면 멈춘다. */
+    fun takeAuto(): Act? {
+        // ✓ 나 + 를 누른 뒤에는 턴이 넘어갈 시간을 준다(뽑은 타일을 보고 다시 움직이지 않게)
+        if (!autoOn || !stable || !clock.mine || pressedAt?.let { time - it < 2500 } == true) return null
+        val a = view.now ?: return press()
         if (a.to.isEmpty()) { pauseAuto("빈 곳을 못 찾음"); return null }
-        val key = compOf(states[pos]).toString() + a.text
-        if (tries.merge(key, 1, Int::plus)!! > 2) { pauseAuto("같은 이동이 두 번 안 됨"); return null }
-        stable = false; lastSig = "" // 옮긴 뒤의 화면을 새로 두 번 확인할 때까지 다음 이동을 주지 않는다
-        return a
+        val n = tryAgain(compOf(states[pos]).toString() + a.text) ?: return null
+        movedAt?.let { if (n == 1) autoMs = ((autoMs * 2 + (time - it)) / 3).toInt().coerceIn(600, 4000) }
+        movedAt = time
+        rest = where.filter { (id, r) -> id !in drags[pos].tiles && r !in handRects }.values.toList()
+        return Act(a.from[0], a.to[0], n > 1)
     }
 
-    fun frame(rec: Recognizer.Result, ring: Boolean, digits: Int?, now: Long): View {
-        if (clock.update(ring, digits, now)) {
-            startBoard = null; none = true; states = emptyList(); pause = null; tries.clear()
+    /** ✓ 나 + 를 누른다. 잘못 누르면 되돌릴 수 없으므로 같은 결론이 두 화면 이어질 때만 누른다. */
+    private fun press(): Act? {
+        val b = button?.takeIf { it.kind == view.press } ?: return null
+        if (pressSeen < 2) return null
+        val n = tryAgain("${b.kind}") ?: return null
+        pressedAt = time
+        return Act(Rect(b.x, b.y, b.x, b.y), null, n > 1)
+    }
+
+    private fun tryAgain(key: String): Int? {
+        val n = tries.merge(key, 1, Int::plus)!!
+        if (n > 2) { pauseAuto("같은 조작이 두 번 안 됨"); return null }
+        stable = false; lastSig = "" // 한 뒤의 화면을 새로 확인할 때까지 다음 일을 주지 않는다
+        return n
+    }
+
+    fun frame(rec: Recognizer.Result, ring: Boolean, digits: Int?, now: Long, button: GameButton? = null): View {
+        this.button = button; time = now
+        if (clock.update(ring || button != null, digits, now)) {
+            startBoard = null; none = true; states = emptyList(); pause = null; tries.clear(); pressedAt = null; movedAt = null; full = false
             view = View("분석 중…")
         }
         val sig = rec.tiles.map { "${it.kind}${if (it.inHand) 'h' else 'b'}${it.glyph.cx / 8},${it.glyph.cy / 8}" }.sorted().joinToString()
-        stable = sig == lastSig && rec.tiles.isNotEmpty(); lastSig = sig
+        stable = rec.tiles.isNotEmpty() && (sig == lastSig || arrived(rec)); lastSig = sig
         if (!clock.mine) {
             // 첫 등록은 세 장 이상 내고 턴이 넘어갔으면 끝난 것
             if (stable) startBoard?.let { b ->
@@ -74,8 +111,19 @@ class Guide(private val millis: Long = 1000) {
                 startBoard = null
             }
             view = View("상대 차례")
-        } else if (stable) view = step(rec, now) // 끄는 중(화면이 변하는 중)에는 하던 안내를 그대로 둔다
-        return View(view.text, if (clock.mine) clock.left(now).toInt() else null, view.canStop, view.now, view.next)
+        } else if (stable) { // 끄는 중(화면이 변하는 중)에는 하던 안내를 그대로 둔다
+            val old = view.press
+            view = step(rec, now)
+            pressSeen = if (view.press == null) 0 else if (view.press == old) pressSeen + 1 else 1
+        }
+        return View(view.text, if (clock.mine) clock.left(now).toInt() else null, view.canStop, view.now, view.next, view.press)
+    }
+
+    /** 자동으로 옮긴 직후: 계획한 판이 됐고 다른 타일이 제자리에 있으면, 화면을 한 번만 보고 다음으로 간다. */
+    private fun arrived(rec: Recognizer.Result): Boolean {
+        if (movedAt == null || lastSig != "" || !clock.mine || startBoard == null || pos + 1 !in states.indices) return false
+        return rec.tiles.groupingBy { it.kind }.eachCount() == total && comp(kindsOf(mine(rec))) == compOf(states[pos + 1]) &&
+            rest.all { r -> rec.board.any { abs(it.rect.cx - r.cx) < 6 && abs(it.rect.cy - r.cy) < 6 } }
     }
 
     private fun kindsOf(groups: List<List<DetectedTile>>) = groups.map { g -> g.map { it.kind } }
@@ -101,15 +149,22 @@ class Guide(private val millis: Long = 1000) {
         if (dirty || at < 0 || count != total) { dirty = false; replan(rec, own, already, count, now) } else pos = at
         // 계획을 다 했는데 시간이 남았으면 더 낼 수 있는지 한 번 더 본다
         if (pos == drags.size && pos > 0) replan(rec, own, already, count, now)
-        return show(rec, own, already, now) ?: run {
+        val v = view(rec, own, already, count, now)
+        if (!autoOn || full || v.now?.to?.isEmpty() != true) return v
+        // 자동인데 새 세트를 놓을 빈 칸이 없다: 붙일 수 있는 것만 붙이고 끝낸다. 그것도 없으면 사람에게 맡긴다.
+        full = true; replan(rec, own, already, count, now)
+        return if (none && !already) v else view(rec, own, already, count, now)
+    }
+
+    private fun view(rec: Recognizer.Result, own: List<List<DetectedTile>>, already: Boolean, count: Map<TileKind, Int>, now: Long): View =
+        show(rec, own, already, now) ?: run {
             // 놓을 자리가 다른 세트에 막힘(옆 세트가 늘어난 경우): 지금 빈칸으로 다시 계산
             replan(rec, own, already, count, now)
             show(rec, own, already, now)
         } ?: View("빈 곳에 놓을 자리를 못 찾았어요")
-    }
 
-    private fun margin() = if (autoOn) 4.0 else 1.5
-    private fun cost(d: Planner.Drag) = if (d.tiles.size > 1) Planner.GROUP_MS else if (autoOn) AUTO_TILE_MS else Planner.TILE_MS
+    private fun margin() = if (autoOn) 2.0 else 1.5
+    private fun cost(d: Planner.Drag) = if (d.tiles.size > 1) Planner.GROUP_MS else if (autoOn) autoMs else Planner.TILE_MS
 
     private fun replan(rec: Recognizer.Result, own: List<List<DetectedTile>>, already: Boolean, count: Map<TileKind, Int>, now: Long) {
         val rows = Grid(rec).rows(own)
@@ -118,7 +173,7 @@ class Guide(private val millis: Long = 1000) {
         where = HashMap(); tiles.forEachIndexed { i, t -> where[i] = t.rect }
         val plan = Planner.forTurn(
             rows.map { r -> r.tiles.map { it?.kind } }, rec.hand.map { it.kind }, rows.map { it.left to it.right }, ((clock.left(now) - margin()) * 1000).toInt().coerceAtLeast(0),
-            meldDone, already, if (autoOn) AUTO_TILE_MS else Planner.TILE_MS, if (autoOn) Planner.NEVER else Planner.GROUP_MS, millis,
+            meldDone, already, if (autoOn) autoMs else Planner.TILE_MS, if (autoOn) Planner.NEVER else Planner.GROUP_MS, millis, newRows = !full,
         )
         none = plan == null; safeNow = plan?.safeNow == true
         drags = plan?.drags ?: emptyList()
@@ -128,12 +183,14 @@ class Guide(private val millis: Long = 1000) {
     private fun show(rec: Recognizer.Result, own: List<List<DetectedTile>>, already: Boolean, now: Long): View? {
         val todo = drags.drop(pos)
         val safe = if (pos > 0) drags[pos - 1].safe else safeNow
-        if (none) return View("뽑으세요")
-        if (todo.isEmpty()) return View("다 냈어요 — ✓를 누르세요", canStop = true)
+        val draw = View(if (autoOn && !already) "낼 것이 없어 뽑는 중" else "뽑으세요", press = if (already) null else GameButton.Kind.DRAW)
+        fun stop(why: String) = View(why + if (autoOn) " — 턴을 끝내는 중" else " — ✓를 누르세요", canStop = true, press = GameButton.Kind.END)
+        if (none) return draw
+        if (todo.isEmpty()) return stop("다 냈어요")
         // 멈출 수 있는 지점에서는, 다음에 멈출 수 있는 지점까지 시간이 될 때만 이어서 안내한다
         val until = todo.subList(0, todo.indexOfFirst { it.safe } + 1).sumOf { cost(it) } / 1000.0
         if ((safe || !already) && valid(rec.boardSets) && until > clock.left(now) - margin() + 0.5)
-            return if (already) View("시간이 없어요 — ✓를 누르세요", canStop = true) else View("뽑으세요")
+            return if (already) stop("시간이 없어요") else draw
         locate(rec, own)
         val grid = Grid(rec)
         val at = HashMap(where)
@@ -153,7 +210,7 @@ class Guide(private val millis: Long = 1000) {
             groups.remove(hit); g.forEachIndexed { i, t -> new[t] = hit[i].rect }
         }
         for (t in kinds.indices) if (t !in new) hand.filter { it.kind == kinds[t] }.minByOrNull { far(t, it.rect) }?.let { hand.remove(it); new[t] = it.rect }
-        where = new
+        where = new; handRects = rec.hand.map { it.rect }.toSet()
     }
 
     /** 남은 k 번째 이동의 화살표. 놓을 칸에 다른 타일이 있으면 null. */
@@ -179,8 +236,8 @@ class Guide(private val millis: Long = 1000) {
     }
 
     companion object {
-        /** 자동 조작으로 한 장 옮기고 결과를 확인하는 데 드는 시간(추정: 끌기 0.8초 + 화면 두 번 확인). */
-        const val AUTO_TILE_MS = 2500
+        /** 자동으로 한 장 옮기고 확인하는 시간의 첫 추정값. 쓰면서 실제 값으로 바뀐다. */
+        const val AUTO_TILE_MS = 1500
     }
 }
 

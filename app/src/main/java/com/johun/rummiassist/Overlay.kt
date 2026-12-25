@@ -158,6 +158,8 @@ class Bar(private val ctx: Context, private val wm: WindowManager, private val o
         wm.updateViewLayout(root, lp)
     }
 
+    fun covers(x: Float, y: Float) = x >= lp.x && x < lp.x + root.width && y >= lp.y && y < lp.y + root.height
+
     fun visible(v: Boolean) { root.visibility = if (v) View.VISIBLE else View.INVISIBLE }
     fun remove() = wm.removeView(root)
 

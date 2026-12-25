@@ -233,7 +233,7 @@ class SyntheticTest {
             val r = rec.recognize(sc.img.px, sc.img.w, sc.img.h)
             for (meld in listOf(true, false)) for (auto in listOf(false, true)) {
                 val desk = Desk(r, Grid(r).pitch); val guide = Guide(300).also { it.meldDone = meld; it.auto = auto }
-                runCatching { Turn(guide, desk, dragMs = if (auto) 2000 else 2800).play().also { moves += it.moves.size } }.onFailure { bad += "seed=$seed meld=$meld auto=$auto: ${it.message}" }
+                runCatching { Turn(guide, desk, dragMs = if (auto) 1200 else 2800).play().also { moves += it.moves.size } }.onFailure { bad += "seed=$seed meld=$meld auto=$auto: ${it.message}" }
                 if (!desk.valid()) bad += "seed=$seed meld=$meld auto=$auto: 끝이 무효"
                 turns++
             }
@@ -255,7 +255,7 @@ class SyntheticTest {
                 lateinit var v: Guide.View
                 repeat(2) { v = guide.frame(r, true, null, now); now += 400 }
                 if (v.canStop) assertTrue("seed=$seed 멈춰도 된다는데 무효", r.boardSets.all { g -> com.johun.rummiassist.core.Solver.isValidSet(g.map { it.kind }) })
-                desk.follow(v.now ?: break); moves++; now += 2000
+                desk.follow(v.now?.takeIf { it.to.isNotEmpty() } ?: break); moves++; now += 2000
                 val img = Img(sc.img.px.clone(), sc.img.w, sc.img.h)
                 for (y in 90 until 1248) for (x in 300 until 1700) if (y < r.rackTop - 25) img.px[y * img.w + x] = s1.px[y * s1.w + 1695]
                 val wb = (sc.wb * desk.scale).roundToInt()

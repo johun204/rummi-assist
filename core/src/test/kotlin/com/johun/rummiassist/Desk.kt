@@ -79,8 +79,8 @@ class Turn(val guide: Guide, val desk: Desk, var now: Long = 100_000, private va
     fun play(change: (Int) -> Unit = {}): Turn {
         look()
         while (true) {
-            val a = view.now ?: break
-            check(moves.size < 30)
+            val a = view.now?.takeIf { it.to.isNotEmpty() } ?: break
+            check(moves.size < 40)
             val next = view.next?.text
             desk.follow(a); moves += a; now += dragMs - 100
             change(moves.size)
